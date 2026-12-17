@@ -26,7 +26,7 @@ export type TerminalStatus = Status;
 const THEME = {
   background: '#10131c',
   foreground: '#cccccc',
-  cursor: '#3794ff',
+  cursor: '#a78bfa',
   cursorAccent: '#10131c',
   /* black stays the surface colour so apps that paint "black" don't punch a
      lighter hole in the terminal. */
@@ -39,9 +39,12 @@ const THEME = {
 
 const FONT = '"JetBrains Mono", "Fira Code", ui-monospace, SFMono-Regular, Menlo, monospace';
 
-function TerminalSession({ visible, nonce, onStatus, cwd, sid }: {
+function TerminalSession({ visible, nonce, onStatus, cwd, sid, fontFamily }: {
   visible: boolean; nonce: number; onStatus: (s: Status) => void;
   cwd?: string; sid?: string;
+  /** Typeface override (the studio passes the Aria sans stack so the whole
+   *  surface is one font; the console keeps the mono stack). */
+  fontFamily?: string;
 }) {
   const hostRef = useRef<HTMLDivElement | null>(null);
   const termRef = useRef<Xterm | null>(null);
@@ -51,7 +54,7 @@ function TerminalSession({ visible, nonce, onStatus, cwd, sid }: {
     const host = hostRef.current;
     if (!host) return;
     const term = new Xterm({
-      fontFamily: FONT,
+      fontFamily: fontFamily ?? FONT,
       fontSize: 16,
       lineHeight: 1.2,
       cursorBlink: true,
@@ -148,7 +151,7 @@ function TerminalSession({ visible, nonce, onStatus, cwd, sid }: {
    session stays mounted (hidden) when another tab is selected. Collapsing the
    panel must not lose the scrollback. */
 export default function TerminalDock({ open: openProp, onToggle, bare,
-  nonce: nonceProp, onStatus, cwd, sid }: {
+  nonce: nonceProp, onStatus, cwd, sid, fontFamily }: {
   open?: boolean;
   onToggle?: () => void;
   bare?: boolean;
@@ -156,6 +159,7 @@ export default function TerminalDock({ open: openProp, onToggle, bare,
   onStatus?: (s: TerminalStatus) => void;
   cwd?: string;
   sid?: string;
+  fontFamily?: string;
 } = {}) {
   const [ownOpen, setOwnOpen] = useState(false);
   const [everOpened, setEverOpened] = useState(false);
@@ -185,7 +189,7 @@ export default function TerminalDock({ open: openProp, onToggle, bare,
       <div className={open ? 'relative block h-full' : 'relative hidden h-full'}>
         {everOpened && (
           <TerminalSession visible={open} nonce={nonce} onStatus={report}
-                           cwd={cwd} sid={sid} />
+                           cwd={cwd} sid={sid} fontFamily={fontFamily} />
         )}
         {/* The docked panel has a Restart button in its header; bare mode
             (Code's shared bottom panel) had no control at all, so an exited
@@ -238,7 +242,7 @@ export default function TerminalDock({ open: openProp, onToggle, bare,
       <div className={open ? 'block' : 'hidden'} style={{ height: 240 }}>
         {everOpened && (
           <TerminalSession visible={open} nonce={nonce} onStatus={setStatus}
-                           cwd={cwd} sid={sid} />
+                           cwd={cwd} sid={sid} fontFamily={fontFamily} />
         )}
       </div>
     </div>

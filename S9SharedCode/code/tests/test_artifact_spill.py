@@ -207,6 +207,28 @@ def test_read_artifact_rejects_bad_handles():
     assert mcp_server.read_artifact("art:0000000000000000")["ok"] is False
 
 
+def test_spilling_does_not_mutate_the_upstream_output(tmp_path, monkeypatch):
+    """Live twice (e-bike + GraphQL runs): `_inputs_block` replaced a coder's
+    >4KB `code` field IN PLACE on the shared AgentResult.output, so the
+    sandbox_executor dispatched afterwards read a handle dict instead of the
+    program and failed "no code in upstream coder output" — while the node
+    file on disk (written at completion) still held the code. The spill is a
+    rendering concern; the result object other nodes read must not change."""
+    monkeypatch.setattr(arts, "STORE", tmp_path / "artifacts")
+    monkeypatch.setattr(skills.artifacts_svc, "STORE", tmp_path / "artifacts")
+    from schemas import AgentResult
+    big_code = "import openpyxl\n" + "x = 1  # padding line\n" * 400
+    out_dict = {"code": big_code, "why": "w", "read": []}
+    nodes = {"n:1": {"result": AgentResult(
+        success=True, agent_name="coder", output=out_dict)}}
+    resolved = skills.resolve_inputs(["n:1"], nodes, "build the model")
+    block = skills._inputs_block(resolved, 400_000, skill_name="distiller")
+    assert '"artifact"' in block  # the spill still happened in the prompt
+    assert out_dict["code"] == big_code, (
+        "spilling mutated the upstream output in place")
+    assert isinstance(out_dict["code"], str)
+
+
 def test_read_artifact_is_offered_to_nodes_that_consume_inputs():
     reg = skills.SkillRegistry()
     assert "read_artifact" in skills._TOOL_CATALOG

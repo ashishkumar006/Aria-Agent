@@ -149,7 +149,7 @@ def test_the_planner_prompt_says_the_same_thing():
     low = md.lower()
     assert "documents" in low and "research chain" in low, (
         "the authoring-must-be-grounded rule is gone from planner.md")
-    assert "never emit `author`/`deck` straight from `user_query`" in md.lower()
+    assert "never emit `author` straight from `user_query`" in md.lower()
 
 
 def test_the_planner_prompt_makes_the_format_explicit():
@@ -158,7 +158,7 @@ def test_the_planner_prompt_makes_the_format_explicit():
     request became a deck (or the reverse)."""
     md = open("prompts/planner.md", encoding="utf-8").read()
     assert "metadata.format" in md
-    assert "EVERY author/deck node" in md
+    assert "EVERY author node" in md
 
 
 def test_the_author_prompt_demands_grounding_in_its_inputs():

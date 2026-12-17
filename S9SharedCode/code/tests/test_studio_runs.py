@@ -140,6 +140,79 @@ def test_waiting_is_a_state_of_its_own(session):
     R.finish(rec["id"])
 
 
+def test_mark_waiting_never_resurrects_a_stopping_run(session):
+    """Stop sets `stopping`; the approval gate's finally-block then calls
+    mark_waiting(False). That must not flip the run back to `running` —
+    the badge would resurrect over a run that is already ending."""
+    rec = R.start(SID, "q")
+    R.mark_waiting(rec["id"], True)
+    ok, _ = R.stop(rec["id"])
+    assert ok
+    R.mark_waiting(rec["id"], False)
+    row = next(r for r in R.list_runs(SID) if r["id"] == rec["id"])
+    assert row["status"] == "stopping", row
+    R.finish(rec["id"], "stopped")
+
+
+def test_frames_reports_its_line_cursor_including_unreadable_lines(session):
+    """A follower advances by LINE, not by frame count: an unreadable line
+    is skipped in `frames` but still occupies a line-offset, so a cursor
+    built from len(frames) re-read the tail on every poll."""
+    rec = R.start(SID, "q")
+    R.append(SID, rec["id"], "delta", {"text": "one"})
+    path = R._transcript(SID, rec["id"])
+    with open(path, "a", encoding="utf-8") as fh:
+        fh.write('{"t": "delta", "tex\n')     # killed mid-write
+    R.append(SID, rec["id"], "delta", {"text": "two"})
+    got = R.frames(SID, rec["id"])
+    assert [f.get("text") for f in got["frames"]] == ["one", "two"]
+    assert got["lines"] == 3, got
+    tail = R.frames(SID, rec["id"], after=got["lines"])
+    assert tail["frames"] == [] and tail["lines"] == 3
+    R.finish(rec["id"])
+
+
+def test_pending_permission_reconstructs_only_for_its_own_session(session):
+    """The reload path: a parked approval must be rebuildable from the
+    registry by the session it parks for — and by no other session."""
+    frame = {"type": "permission", "id": "pe-test12345", "tool": "edit_file",
+             "path": "proj/app.py", "summary": "edit proj/app.py",
+             "diff": "@@ -1 +1 @@\n-old\n+new", "run": "r-x"}
+    entry = A._code_perm_put("pe-test12345", session=SID, run="r-x", frame=frame)
+    try:
+        assert A._code_perm_pending(SID)["id"] == "pe-test12345"
+        assert A._code_perm_pending("s-someone-else") is None
+        assert A._code_perm_pending("") is None
+        sw.bind(SID)
+        with TestClient(app) as c:
+            got = c.get(f"/api/studio/pending-permission?sid={SID}").json()
+            assert got["pending"]["id"] == "pe-test12345", got
+            assert got["pending"]["diff"].startswith("@@")
+            other = c.get("/api/studio/pending-permission?sid=s-other").json()
+            assert other["pending"] is None, other
+    finally:
+        A._code_perm_drop("pe-test12345")
+    assert A._code_perm_pending(SID) is None
+    assert entry["frame"]["id"] == "pe-test12345"
+
+
+def test_evicting_the_oldest_parked_approval_wakes_its_waiter(session, monkeypatch):
+    """At the cap, the oldest entry is dropped. Its waiter must wake
+    immediately (decision None = fail closed) instead of sitting out the
+    full 300s behind a card that can no longer be answered."""
+    monkeypatch.setattr(A, "_CODE_PERM_MAX", 1)
+    first = A._code_perm_put("pe-old000001", session=SID,
+                             frame={"id": "pe-old000001"})
+    second = A._code_perm_put("pe-new000002", session=SID,
+                              frame={"id": "pe-new000002"})
+    try:
+        assert first["event"].is_set(), "evicted waiter was left parked"
+        assert first["decision"] is None, "eviction must fail closed, not approve"
+        assert not second["event"].is_set()
+    finally:
+        A._code_perm_drop("pe-new000002")
+
+
 def test_two_sessions_do_not_share_a_run_list(session):
     other = "s-other"
     R.forget(other)

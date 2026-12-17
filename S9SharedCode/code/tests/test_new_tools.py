@@ -20,6 +20,8 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
 import mcp_server as mcp
+import mcp_tools.assistant as _assistant
+import mcp_tools.web as _web
 from skills import _TOOL_CATALOG
 
 NEW_TOOLS = [
@@ -325,7 +327,7 @@ class TestCalendarQuery:
             seen.update({"service": service, "op": op, "args": args})
             return {"ok": True, "events": []}
 
-        monkeypatch.setattr(mcp, "_gw_integration", _fake)
+        monkeypatch.setattr(_assistant, "_gw_integration", _fake)
         out = mcp.calendar_query("2026-01-01T00:00:00Z", "2026-01-02T00:00:00Z", 5)
         assert out == {"ok": True, "events": []}
         assert (seen["service"], seen["op"]) == ("calendar", "list")
@@ -391,7 +393,7 @@ class TestSlackHistory:
             seen.update({"service": service, "op": op, "args": args})
             return {"ok": True, "messages": []}
 
-        monkeypatch.setattr(mcp, "_gw_integration", _fake)
+        monkeypatch.setattr(_assistant, "_gw_integration", _fake)
         assert mcp.slack_history("C123", 10) == {"ok": True, "messages": []}
         assert (seen["service"], seen["op"]) == ("slack", "history")
 
@@ -453,7 +455,7 @@ class TestWaybackFetch:
             assert "web.archive.org/web/20240101120000id_" in url
             return {"status": 200, "text": "old content", "length_bytes": 11}
 
-        monkeypatch.setattr(mcp, "_extract_page", _fake)
+        monkeypatch.setattr(_web, "_extract_page", _fake)
         _Client.routes = {"web.archive.org": _Resp(payload=self.CDX)}
         out = asyncio.run(mcp.wayback_fetch("https://example.com/old"))
         assert out["text"] == "old content"

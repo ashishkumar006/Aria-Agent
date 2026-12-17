@@ -41,6 +41,68 @@ def test_normalize_extracts_vendor_free_and_capabilities():
     assert out[2]["vendor"] == "kilo-auto"
 
 
+def test_normalize_derives_per_model_reasoning_efforts():
+    """Each model offers DIFFERENT thinking levels upstream, declared under
+    opencode.reasoning_options (effort values) — e.g. one model stops at
+    "high", another adds "xhigh"/"max", a third has "none"/"minimal". The
+    roster must carry that model's own list (minus "none", the off state),
+    not one menu for every model. reasoning_via separately records which
+    wire parameter the gateway must use."""
+    raw = [
+        {"id": "x/scalar-model", "pricing": {"prompt": "0", "completion": "0"},
+         "supported_parameters": ["tools", "reasoning", "reasoning_effort"],
+         "opencode": {"reasoning_options": [
+             {"type": "effort", "values": ["low", "medium", "high", "xhigh", "max"]}]}},
+        {"id": "x/object-model", "pricing": {"prompt": "0", "completion": "0"},
+         "supported_parameters": ["tools", "reasoning", "include_reasoning"],
+         "opencode": {"reasoning_options": [
+             {"type": "effort", "values": ["none", "low", "high", "max"]}]}},
+        {"id": "x/variant-model", "pricing": {"prompt": "0", "completion": "0"},
+         "supported_parameters": ["tools", "reasoning"],
+         "opencode": {"reasoning_options": [],
+                      "variants": {
+                          "minimal": {"reasoning": {"enabled": True, "effort": "minimal"}},
+                          "high": {"reasoning": {"enabled": True, "effort": "high"}}}}},
+        {"id": "x/toggle-model", "pricing": {"prompt": "0", "completion": "0"},
+         "supported_parameters": ["tools", "reasoning"],
+         "opencode": {"reasoning_options": [{"type": "toggle"}]}},
+        {"id": "x/plain-model", "pricing": {"prompt": "0", "completion": "0"},
+         "supported_parameters": ["tools", "temperature"]},
+    ]
+    out = {n["id"]: n for n in (KM._normalize(m) for m in raw) if n}
+    assert out["x/scalar-model"]["reasoning_efforts"] == \
+        ["low", "medium", "high", "xhigh", "max"]
+    assert out["x/scalar-model"]["reasoning_via"] == "scalar"
+    assert out["x/object-model"]["reasoning_efforts"] == ["low", "high", "max"]
+    assert out["x/object-model"]["reasoning_via"] == "object"
+    assert out["x/variant-model"]["reasoning_efforts"] == ["minimal", "high"]
+    assert out["x/toggle-model"]["reasoning_efforts"] == []
+    assert out["x/toggle-model"]["supports_reasoning"] is True
+    assert out["x/plain-model"]["reasoning_efforts"] == []
+    assert out["x/plain-model"]["reasoning_via"] == ""
+    assert not out["x/plain-model"]["supports_reasoning"]
+
+
+def test_kilo_provider_sends_reasoning_object_for_object_models(monkeypatch):
+    """A reasoning-only model used to get the scalar stripped by the fallback
+    retry, so the caller's chosen effort silently did nothing. It now gets
+    the object form; scalar models and unknown models keep the scalar."""
+    monkeypatch.setattr(KM, "_LAST_GOOD", {"models": [
+        {"id": "x/object-model", "reasoning_via": "object"},
+        {"id": "x/scalar-model", "reasoning_via": "scalar"},
+    ], "fetched_at": 0.0, "error": None})
+    p = P.KiloProvider(api_key="k", model="x/object-model")
+    body: dict = {}
+    assert p._apply_reasoning(body, "high", "x/object-model") is True
+    assert body == {"reasoning": {"effort": "high"}}
+    body = {}
+    assert p._apply_reasoning(body, "low", "x/scalar-model") is True
+    assert body == {"reasoning_effort": "low"}
+    body = {}
+    assert p._apply_reasoning(body, "medium", "x/unknown") is True
+    assert body == {"reasoning_effort": "medium"}
+
+
 def test_picks_a_free_tool_calling_model_not_a_hardcoded_name():
     """The default must come from the roster, not from a literal in source.
 

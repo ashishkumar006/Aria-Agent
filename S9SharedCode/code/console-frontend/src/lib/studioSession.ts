@@ -124,24 +124,28 @@ export interface StudioState {
 }
 
 export function useStudioWorkspace(sid: string): StudioState {
-  const [ws, setWs] = useState<StudioWorkspace | null>(null);
-  const [ready, setReady] = useState(false);
+  // Tagged by sid: this hook now lives ABOVE the keyed shell (so a session
+  // switch doesn't remount — and visibly blink — the whole studio), which
+  // means a previous session's workspace must never render as the new
+  // session's roots while its fetch is in flight.
+  const [tagged, setTagged] = useState<{ sid: string; ws: StudioWorkspace | null } | null>(null);
+  const [readySid, setReadySid] = useState('');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
 
   const refresh = useCallback(async () => {
     try {
       const next = await api.studioWorkspace(sid);
-      setWs(next || null);
+      setTagged({ sid, ws: next || null });
       setError(next?.error || '');
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
     } finally {
-      setReady(true);
+      setReadySid(sid);
     }
   }, [sid]);
 
-  useEffect(() => { setReady(false); void refresh(); }, [refresh]);
+  useEffect(() => { void refresh(); }, [refresh]);
 
   const mutate = useCallback(async (
     fn: () => Promise<StudioWorkspace | undefined>,
@@ -150,7 +154,7 @@ export function useStudioWorkspace(sid: string): StudioState {
     try {
       const next = await fn();
       if (next?.error) { setError(next.error); return next.error; }
-      if (next) setWs(next);
+      if (next) { setTagged({ sid, ws: next }); setReadySid(sid); }
       setError('');
       return '';
     } catch (e) {
@@ -160,10 +164,13 @@ export function useStudioWorkspace(sid: string): StudioState {
     } finally {
       setBusy(false);
     }
-  }, []);
+  }, [sid]);
 
+  const current = tagged && tagged.sid === sid ? tagged.ws : null;
   return {
-    ws, ready, busy, error, refresh,
+    ws: current,
+    ready: readySid === sid,
+    busy, error, refresh,
     addFolder: (path) => mutate(() => api.studioRootAdd(sid, path)),
     removeFolder: (path) => mutate(() => api.studioRootRemove(sid, path)),
     makePlayground: () => mutate(() => api.studioPlayground(sid)),

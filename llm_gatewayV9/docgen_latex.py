@@ -90,6 +90,19 @@ _MD_LINK = re.compile(r"\[([^\]]+)\]\((https?://[^\s)]+)\)")
 _URL_BARE = re.compile(r"(?<![\w/)])https?://[^\s)]+")
 
 
+# Placeholder sentinels for held spans (maths, brace groups, markdown
+# tokens). They used to be \x00-delimited, which broke whenever one held
+# span nested inside another: a maths placeholder inside a **bold** span
+# was captured into the bold token's body WITH its NULs, then escaped into
+# \\textbf{...} verbatim — TeX rejects NUL ("Text line contains an invalid
+# character") and the whole render fell back to reportlab. Printable,
+# improbable-but-valid sentinels survive escaping untouched (no escapable
+# characters in them), nesting works, and a final sweep guarantees no
+# sentinel or stray control byte can ever reach the compiler.
+def _ph(kind: str, idx: int) -> str:
+    return f"ARIAPH{kind}{idx}ZZ"
+
+
 def _tex_escape(s: str) -> str:
     """Escape text for LaTeX, preserving maths spans and markdown emphasis."""
     # Maths first: split on `$...$` so nothing inside is escaped into soup.
@@ -174,7 +187,7 @@ def _tex_inline(s: str) -> str:
         # `[`, `]` or space) is left alone.
         span = re.sub(r"\\\\([a-zA-Z])", r"\\\1", span)
         maths.append(span)
-        return f"\x00M{len(maths) - 1}\x00"
+        return _ph("M", len(maths) - 1)
 
     # Braced groups are TeX syntax in ORDINARY prose too, not only in maths:
     # `1 in 5{,}000` and `10{,}000` are how a LaTeX writer writes a thousands
@@ -190,7 +203,7 @@ def _tex_inline(s: str) -> str:
         inner = m.group(0)[1:-1]
         esc = "".join(_ESC.get(c, c) for c in inner)
         held_groups.append("{" + esc + "}")
-        return f"\x00G{len(held_groups) - 1}\x00"
+        return _ph("G", len(held_groups) - 1)
 
     held = re.sub(r"\\\[(.+?)\\\]", _hold, raw, flags=re.S)          # \[...\]
     held = re.sub(r"\\\((.+?)\\\)", _hold, held, flags=re.S)        # \(...\)
@@ -207,7 +220,7 @@ def _tex_inline(s: str) -> str:
 
     def _tok(fmt: str, body: str) -> str:
         tokens.append((fmt, body))
-        return f"\x00T{len(tokens) - 1}\x00"
+        return _ph("T", len(tokens) - 1)
 
     held = _MD_LINK.sub(lambda m: _tok("link", f"{m.group(1)}|{m.group(2)}"), held)
     held = _MD_CODE.sub(lambda m: _tok("code", m.group(1)), held)
@@ -228,12 +241,16 @@ def _tex_inline(s: str) -> str:
             rep = f"\\textbf{{{esc(body)}}}"
         else:
             rep = f"\\emph{{{esc(body)}}}"
-        out = out.replace(f"\x00T{idx}\x00", rep)
+        out = out.replace(_ph("T", idx), rep)
     for idx in range(len(maths) - 1, -1, -1):
-        out = out.replace(f"\x00M{idx}\x00", maths[idx])
+        out = out.replace(_ph("M", idx), maths[idx])
     for idx in range(len(held_groups) - 1, -1, -1):
-        out = out.replace(f"\x00G{idx}\x00", held_groups[idx])
-    return out
+        out = out.replace(_ph("G", idx), held_groups[idx])
+    # Belt and braces: a sentinel that somehow survived (nested capture)
+    # or a stray control byte from the source must never reach TeX — one
+    # bad byte fails the whole compile into a silent reportlab fallback.
+    out = re.sub(r"ARIAPH[MTG]\d+ZZ", "", out)
+    return "".join(c for c in out if c == "\n" or c == "\t" or ord(c) >= 32)
 
 
 # ── document preamble ───────────────────────────────────────────────────────

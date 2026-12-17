@@ -38,16 +38,25 @@ Emitted, in this order:
     TOOL_CALL_END            per tool invocation
     TOOL_CALL_RESULT         per tool result
     ACTIVITY_SNAPSHOT        for "thinking…" / heartbeat status
+    CUSTOM                   for A2UI surfaces: name "a2ui.surface",
+                             value = the validated surface
     TEXT_MESSAGE_CONTENT     per answer chunk
     TEXT_MESSAGE_END         once, before the terminal event
     RUN_FINISHED | RUN_ERROR exactly one, last
+
+`custom(name, value)` is the AG-UI extension point, and `a2ui_surface_event`
+uses it to let an A2UI surface ride this stream without inventing a second
+envelope: the event is `{"type": "CUSTOM", "name": "a2ui.surface", "value":
+<surface>}`, and the surface is carried verbatim after the catalog validates
+it (a rejected surface raises `a2ui_catalog.CatalogError` with its
+{path, component, reason} fields rather than reaching a client).
 
 Deliberately NOT emitted: STATE_SNAPSHOT / STATE_DELTA / MESSAGES_SNAPSHOT
 (Aria's conversation history already lives behind
 `GET /api/chat/threads/{id}`, and duplicating it into the event stream would
 mean two sources of truth), REASONING_* (the chat path has no chain-of-thought
-to expose), SUBAGENT_* (no delegated runs on this path), and RAW/CUSTOM (no
-extension needs them yet - the activity snapshot covers status).
+to expose), SUBAGENT_* (no delegated runs on this path), and RAW (nothing
+needs it).
 
 Invariants the spec is strict about, and which the tests assert:
   * a run starts with RUN_STARTED and ends with RUN_FINISHED or RUN_ERROR
@@ -144,6 +153,31 @@ def activity_snapshot(message_id: str, text: str,
                       activity_type: str = "status") -> dict[str, Any]:
     return {**_base("ACTIVITY_SNAPSHOT"), "messageId": message_id,
             "activityType": activity_type, "content": {"text": text}}
+
+
+def custom(name: str, value: Any) -> dict[str, Any]:
+    """An AG-UI CUSTOM event: the spec's extension point.
+
+    `name` namespaces the extension and `value` carries it; a client that
+    does not know the name is expected to ignore the event, which is why this
+    is the right way to add a payload without changing the core vocabulary.
+    """
+    return {**_base("CUSTOM"), "name": str(name), "value": value}
+
+
+def a2ui_surface_event(surface: dict[str, Any]) -> dict[str, Any]:
+    """Carry an A2UI surface on an AG-UI stream as `a2ui.surface`.
+
+    The surface is validated against the catalog first: AG-UI is a transport,
+    not a second validator, and a client that trusts the event would render
+    whatever arrived. The value is the surface the caller supplied (verbatim),
+    not a re-wrapped or normalised copy - validation is a gate, not a rewrite.
+    A rejected surface raises `a2ui_catalog.CatalogError`, whose
+    {path, component, reason} fields say where and why.
+    """
+    import a2ui_catalog as _cat
+    _cat.validate_surface(surface)
+    return custom("a2ui.surface", surface)
 
 
 # ── wire format ──────────────────────────────────────────────────────────────

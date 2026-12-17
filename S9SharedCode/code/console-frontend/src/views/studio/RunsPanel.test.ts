@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { buildEvents } from './RunsPanel';
+import { appendRunFrames, buildEvents } from './RunsPanel';
 import type { StudioRunFrame } from '../../api';
 
 /* The RUNS panel is the only surface that renders the raw transcript file;
@@ -69,5 +69,27 @@ describe('buildEvents', () => {
 
   it('folds nothing into an empty transcript', () => {
     expect(buildEvents([])).toEqual([]);
+  });
+});
+
+/* The live-follow race: overlapping polls once fetched with the same
+   `after=` (the closure's frames.length) and appended the same batch twice.
+   appendRunFrames is the dedupe the poll now goes through. */
+describe('appendRunFrames', () => {
+  it('appends a fresh batch at the cursor', () => {
+    expect(appendRunFrames([1, 2], [3, 4], 2)).toEqual([1, 2, 3, 4]);
+  });
+
+  it('drops a batch that is already fully on screen', () => {
+    expect(appendRunFrames([1, 2, 3, 4], [3, 4], 2)).toEqual([1, 2, 3, 4]);
+  });
+
+  it('slices the overlap off a late-arriving batch', () => {
+    expect(appendRunFrames([1, 2, 3], [2, 3, 4, 5], 1)).toEqual([1, 2, 3, 4, 5]);
+  });
+
+  it('returns the same array for an empty batch', () => {
+    const prev = [1];
+    expect(appendRunFrames(prev, [], 1)).toBe(prev);
   });
 });

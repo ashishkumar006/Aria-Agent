@@ -52,7 +52,11 @@ class ChatRequest(BaseModel):
     tools: Optional[list[ToolDef]] = None
     tool_choice: Optional[Union[str, dict[str, Any]]] = None  # "auto" | "none" | {name}
     cache_system: Optional[bool] = None
-    reasoning: Optional[Literal["off", "low", "medium", "high"]] = None
+    # The full effort vocabulary upstream models offer (opencode
+    # reasoning_options): minimal…max. Providers that cannot honour a level
+    # strip it on their fallback retry rather than the schema rejecting it.
+    reasoning: Optional[Literal["off", "none", "minimal", "low", "medium",
+                                "high", "xhigh", "max"]] = None
     response_format: Optional[ResponseFormat] = None
 
     # New in V3: when set, the gateway runs a router LLM first to pick a worker tier.

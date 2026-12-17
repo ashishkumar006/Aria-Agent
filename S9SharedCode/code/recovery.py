@@ -57,6 +57,13 @@ def classify_failure(error_text: str, error_code: str | None = None) -> Recovery
     )
     if any(m in e for m in environmental_markers):
         return "environmental"
+    # A sandbox process that ran and exited non-zero is an upstream (coder)
+    # failure, full stop — checked BEFORE the transient substrings, because
+    # the stderr tail carried in the error may legitimately contain words
+    # like "timeout" or "connection" (the code's own exception), and those
+    # must not reroute a fixable code error to the transient skip.
+    if "sandbox exited" in e:
+        return "upstream_failure"
     transient_markers = (
         "503", "502", "504",
         "timeout", "timed out",

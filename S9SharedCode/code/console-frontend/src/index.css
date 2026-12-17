@@ -7,10 +7,14 @@
 @theme {
   --color-void: #090909;
   --color-panel: #0e0e12;
-  --color-edge: rgba(255, 255, 255, 0.10);
+  --color-edge: rgba(255, 255, 255, 0.06);
   --color-accent: #8b7cf6;
   --color-mint: #7ee2a8;
   --color-rose: #ff8f8f;
+  /* Brand accent — Aria violet. #6D4AFF is the console's signature violet;
+     every `text-accent` / `bg-accent` / `border-accent` utility resolves from
+     this one token so Studio and the rest of the console cannot drift apart. */
+  --color-accent: #6D4AFF;
   /* De-emphasised metadata tier. Tailwind's zinc-500 on these panels is
      3.9:1 and zinc-600 is 2.5:1 — both fail WCAG AA (4.5:1) at the 10.5-12px
      sizes this tier uses. This is 5.6:1 on #0e0e12 and still reads as
@@ -48,7 +52,7 @@
 
   /* Glassmorphic layers */
   --color-glass: rgba(255, 255, 255, 0.04);
-  --color-glass-border: rgba(255, 255, 255, 0.07);
+  --color-glass-border: rgba(255, 255, 255, 0.05);
   --color-glass-hover: rgba(255, 255, 255, 0.08);
 
   /* Motion */
@@ -72,18 +76,46 @@
    neutral #090909 page reads as a blue line wherever a rail meets the page.
    Inside the studio they are neutralised; the console keeps its own. */
 .studio-oc {
-  --color-surface-0: #0e0e12;
-  --color-surface-1: #14141a;
-  --color-surface-2: #1b1b22;
+  /* OpenCode dark surfaces: neutral near-black graphite, not cool-biased blue.
+     Keeps the Aria violet accent as the only saturated signal. */
+  --color-surface-0: #0a0a0a;
+  --color-surface-1: #0f0f0f;
+  --color-surface-2: #141414;
+  /* surface-3/4 stay neutral graphite too — the root values (#1e2435 /
+     #252c42) are the deep-blue cast that read as murk against the void. */
+  --color-surface-3: #1a1a1a;
+  --color-surface-4: #232323;
   background: var(--color-void);
 }
+
+/* One typeface in the studio: Aria's default sans stack everywhere,
+   including elements still carrying font-mono/ide-mono utilities (labels,
+   paths, chips, code-adjacent text). Monaco and the terminal receive the
+   same stack via their fontFamily options. */
+.studio-oc .font-mono,
+.studio-oc .ide-mono { font-family: var(--font-sans) !important; }
+
+/* Code itself is the one exception: file contents, shell output and diffs
+   render in JetBrains Mono (the console's --font-mono) so code reads as
+   code at a glance, distinct from the sans UI around it. */
+.studio-oc .code-view { font-family: var(--font-mono); }
+
+/* Session switch: the shell remounts per session (buffers/transcript must
+   never leak across), which used to hard-blink. A short fade turns the
+   remount into a perceived transition instead of a flicker. */
+@keyframes studio-in {
+  from { opacity: 0; transform: translateY(3px); }
+  to { opacity: 1; transform: none; }
+}
+.studio-oc.session-enter { animation: studio-in 0.18s ease-out; }
+.studio-oc .sel-popup { animation: studio-in 0.16s ease-out; }
 
 /* The editor surface stays the console panel colour, never the OS dark-red.
    The Monaco theme sets this too, but the surfacing rules here win. */
 .studio-oc .monaco-editor,
 .studio-oc .monaco-editor .overflow-guard,
 .studio-oc .monaco-editor .monaco-scrollable-element {
-  background-color: #0e0e12 !important;
+  background-color: #0f0f0f !important;
 }
 
 /* The Explorer's preview is a code BLOCK, not the editor: the lighter #1E1E1E
@@ -99,7 +131,93 @@
 .studio-oc .monaco-scrollable-element > .scrollbar.vertical { width: 4px !important; }
 .studio-oc .monaco-scrollable-element > .scrollbar.horizontal { height: 4px !important; }
 .studio-oc .monaco-scrollable-element > .scrollbar > .slider { border-radius: 2px; }
-.studio-oc ::selection { background: rgba(139, 124, 246, 0.35); }
+.studio-oc ::selection { background: rgba(109, 74, 255, 0.35); }
+
+/* ── Studio IDE surface ─────────────────────────────────────────────────────
+   Low-chrome, monospace-heavy IDE typography and layout, scoped to .studio-oc
+   so the rest of the console is untouched. OpenCode-reading surface:
+   near-black chrome, hairline borders, tight monospace UI text, violet used
+   only as the active/selected signal. */
+
+ /* Monospace UI text — session tabs, editor tabs, panel tabs, breadcrumbs,
+    line labels, status readouts. Everything a developer scans at a glance. */
+ .studio-oc .ide-mono,
+ .studio-oc [data-ide-mono] {
+   font-family: var(--font-mono);
+   font-feature-settings: 'cv01', 'cv02', 'cv11', 'ss01';
+   font-variant-numeric: tabular-nums;
+ }
+
+ /* Tight, tile-like controls: 10-11px, minimal padding, subtle border.
+    Applied to session tabs, panel tabs, dock tabs, composer row buttons. */
+ .studio-oc .ide-tile {
+   @apply relative flex flex-none items-center justify-center rounded-sm border border-transparent px-2 py-1 text-[11px] font-medium text-zinc-400 transition-colors duration-150;
+   @apply hover:bg-white/5 hover:text-zinc-200 hover:border-white/10;
+ }
+ .studio-oc .ide-tile.active,
+ .studio-oc .ide-tile[aria-selected="true"] {
+   @apply border-b-2 border-b-accent bg-white/5 text-zinc-100;
+ }
+
+ /* Editor / session tabs — OpenCode reading: small, monospace, tight,
+    a hairline violet underline on the active tab, nothing on inactive. */
+ .studio-oc .ide-tab {
+   @apply relative flex flex-none items-center justify-center rounded-sm border-b-1 border-b-transparent border-r border-glass-border px-2 py-1 text-[11px] font-medium text-zinc-400 transition-colors duration-150;
+   font-family: var(--font-mono);
+   font-feature-settings: 'cv01', 'cv02', 'cv11', 'ss01';
+   font-variant-numeric: tabular-nums;
+   @apply hover:bg-white/5 hover:text-zinc-200;
+ }
+ .studio-oc .ide-tab.active,
+ .studio-oc .ide-tab[aria-selected="true"] {
+   /* Selected = whiter than the neighbours (zinc-400), not the accent
+      colour: the tab you are in reads by brightness, not by hue. */
+   @apply border-b-accent bg-white/[0.03] font-semibold text-zinc-100;
+ }
+ .studio-oc .ide-tab .ide-tab-close {
+   @apply flex h-4 w-4 flex-none items-center justify-center rounded-sm text-zinc-500 opacity-0 transition-colors duration-150;
+   @apply group-hover:opacity-100 group-focus-within:opacity-100 hover:bg-white/10 hover:text-zinc-100;
+ }
+
+ /* Subtle pane border — hairline, never a card shadow. */
+ .studio-oc .ide-border {
+   @apply border border-glass-border;
+ }
+
+ /* Active surface tint — the one saturated colour in the IDE. */
+ .studio-oc .ide-active {
+   @apply bg-white/5 text-zinc-50;
+ }
+
+ /* Muted metadata tier that still clears WCAG AA at 10.5-12px. */
+ .studio-oc .ide-dim { color: var(--color-zinc-muted); }
+
+ /* Focus ring: violet, tight offset, never a blue browser default. */
+ .studio-oc .ide-focus:focus-visible {
+   outline: 2px solid var(--color-accent);
+   outline-offset: 1px;
+   outline-radius: 2px;
+ }
+
+ /* Hover lift on rows: a hairline brighter, no transform. */
+ .studio-oc .ide-row {
+   @apply transition-colors duration-150 hover:bg-white/[0.03];
+ }
+
+ /* Scrollbar: thin, dark, only visible in motion. */
+ .studio-oc .ide-scrollbar {
+   scrollbar-width: thin;
+   scrollbar-color: rgba(255, 255, 255, 0.12) transparent;
+ }
+ .studio-oc .ide-scrollbar::-webkit-scrollbar { width: 5px; height: 5px; }
+ .studio-oc .ide-scrollbar::-webkit-scrollbar-track { background: transparent; }
+ .studio-oc .ide-scrollbar::-webkit-scrollbar-thumb {
+   background: rgba(255, 255, 255, 0.12);
+   border-radius: 3px;
+ }
+ .studio-oc .ide-scrollbar::-webkit-scrollbar-thumb:hover {
+   background: rgba(255, 255, 255, 0.2);
+ }
 
 /* Queued queries slide in as they are stacked, so the eye catches the new row
    without the whole composer jumping. Respects reduced-motion. */
@@ -411,7 +529,10 @@ button, a, input, textarea, select, summary, [role="button"] {
 .prose-chat ul, .prose-chat ol { margin: 0.5rem 0; padding-left: 1.3rem; }
 .prose-chat ul { list-style: disc; }
 .prose-chat ol { list-style: decimal; }
-.prose-chat li { margin: 0.25rem 0; }
+.prose-chat li { margin: 0.35rem 0; }
+.prose-chat li::marker { color: var(--color-zinc-500); }
+.prose-chat ul ul, .prose-chat ul ol,
+.prose-chat ol ul, .prose-chat ol ol { margin-top: 0.3rem; margin-bottom: 0.3rem; }
 .prose-chat li > ul, .prose-chat li > ol { margin: 0.2rem 0; }
 .prose-chat a { color: #7AA2F7; text-decoration: none; }
 .prose-chat a:hover { text-decoration: underline; }
@@ -428,6 +549,24 @@ button, a, input, textarea, select, summary, [role="button"] {
   overflow-wrap: anywhere;
 }
 .file-ref:hover { text-decoration: underline; color: #A9C6FF; }
+/* In the studio a file reference is a clean blue link — no chip, no box.
+   The grey box was the inline-code pill leaking around the button when the
+   path arrived backticked (`.prose-chat :not(pre) > code`); unwrap it. */
+.studio-oc .file-ref {
+  color: #5ea2ff;
+  background: transparent;
+  border: none;
+  /* Model output wraps filenames in **bold**; the link itself must not
+     inherit that weight — it read as shouting next to body text. */
+  font-weight: 400;
+}
+.studio-oc .file-ref:hover { color: #8fc0ff; }
+.studio-oc .prose-chat code:has(> .file-ref) {
+  background: transparent;
+  border: none;
+  padding: 0;
+  border-radius: 0;
+}
 .file-ref:focus-visible {
   outline: 2px solid #7AA2F7;
   outline-offset: 1px;

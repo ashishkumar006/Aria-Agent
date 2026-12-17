@@ -115,6 +115,47 @@ def test_apply_revert_undoes_one_hunk_over_http(session):
     assert "FIFTEEN edited" in now, "the other hunk must survive"
 
 
+def test_reverting_a_duplicate_block_hunk_hits_its_own_copy(session):
+    """Two identical edited sites mint two hunks with the same old/new
+    blocks (distinguished only by occurrence in the fingerprint). Reverting
+    the SECOND must restore the second copy — first-match search reverted
+    the first copy instead, silently deciding a hunk nobody clicked."""
+    root = session[0]
+    f = root / "dup.py"
+    block = ["c1", "c2", "c3"]
+    filler = [f"filler{i}" for i in range(1, 9)]
+    before_lines = (block + ["OLD"] + ["c4", "c5", "c6"] + filler
+                    + block + ["OLD"] + ["c4", "c5", "c6"] + ["end"])
+    before = "\n".join(before_lines) + "\n"
+    f.write_text(before, encoding="utf-8")
+    path = "proj/dup.py"
+    _bind()
+    A._code_review_take(path, "edit_file", "s", "", turn="t-dup")
+    after = before.replace("OLD", "NEW")
+    f.write_text(after, encoding="utf-8")
+    import difflib
+    d = "\n".join(difflib.unified_diff(
+        before.splitlines(), after.splitlines(),
+        fromfile=f"a/{path}", tofile=f"b/{path}", lineterm="", n=3))
+    A._code_review_take(path, "edit_file", "s", d, turn="t-dup")
+
+    _bind()
+    got = R.changes_payload(SID, path, A._code_review_abs)
+    row = next(r for r in got["changes"] if r["path"] == path)
+    assert len(row["hunks"]) == 2, row["hunks"]
+    assert [h["occurrence"] for h in row["hunks"]] == [0, 1], row["hunks"]
+    assert row["hunks"][0]["id"] != row["hunks"][1]["id"]
+
+    second = row["hunks"][1]
+    out = R.apply_hunk(SID, path, A._code_review_abs,
+                       hunk_id=second["id"], action="revert")
+    assert out["ok"], out
+    lines = f.read_text(encoding="utf-8").splitlines()
+    assert lines.count("NEW") == 1 and lines.count("OLD") == 1, lines
+    # The FIRST copy is the one still edited; the second was restored.
+    assert lines.index("NEW") < lines.index("OLD"), lines
+
+
 def test_apply_keep_never_touches_the_file(session):
     path, ids = _stage()
     _bind()

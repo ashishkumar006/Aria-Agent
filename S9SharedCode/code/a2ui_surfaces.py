@@ -192,11 +192,20 @@ def generation_prompt(request: str,
 
 
 class GenerationRejected(Exception):
-    """The model's surface did not survive validation."""
+    """The model's surface did not survive validation.
 
-    def __init__(self, message: str, detail: str | None = None):
+    `detail` stays a human-readable string (it is what existing callers and
+    the retry prompt read); `fields` is the same rejection in the catalog's
+    {path, component, reason} vocabulary so an API response can be machine
+    read without parsing prose.
+    """
+
+    def __init__(self, message: str, detail: str | None = None,
+                 fields: dict[str, Any] | None = None):
         super().__init__(message)
         self.detail = detail
+        self.fields = fields or {"path": None, "component": None,
+                                 "reason": detail or message}
 
 
 async def generate_surface(request: str,
@@ -221,6 +230,7 @@ async def generate_surface(request: str,
     prompt = generation_prompt(request, context)
     system_prompt, user_prompt = prompt
     last_error: str | None = None
+    last_fields: dict[str, Any] | None = None
 
     for attempt in range(MAX_RETRIES + 1):
         # The retry prompt carries the diagnosis. Without this the second
@@ -245,9 +255,17 @@ async def generate_surface(request: str,
                   flush=True)
             continue
         try:
-            surface = C.validate_surface(obj)
+            # Validate the payload as sent (catalogId, surfaceId, size, data
+            # bindings), then rebuild it through the one producer so a
+            # generated surface has exactly the envelope a deterministic one
+            # does.
+            checked = C.validate_surface(obj)
+            surface = C.make_surface(
+                checked["components"], checked.get("data"),
+                surface_id=checked["surfaceId"], text=checked.get("text"))
         except C.CatalogError as e:
             last_error = str(e)
+            last_fields = e.detail()
             print(f"[a2ui] surface rejected: {e}", flush=True)
             continue
         return {
@@ -261,7 +279,7 @@ async def generate_surface(request: str,
 
     raise GenerationRejected(
         f"the model did not produce a usable surface after "
-        f"{MAX_RETRIES + 1} attempt(s)", last_error)
+        f"{MAX_RETRIES + 1} attempt(s)", last_error, fields=last_fields)
 
 
 def surface_messages(surface: dict[str, Any]) -> list[dict[str, Any]]:

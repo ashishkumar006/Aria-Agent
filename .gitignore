@@ -53,3 +53,9 @@ build/
 *.db
 *.db-wal
 *.db-shm
+
+# LaTeX compile cache + last-failed source (contains user content traces)
+llm_gatewayV9/tools/cache/*.tex
+
+# Agent runtime logs (tracked copies predate the *.out* rule)
+S9SharedCode/code/logs/

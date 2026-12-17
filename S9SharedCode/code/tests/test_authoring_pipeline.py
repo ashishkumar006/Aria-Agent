@@ -27,21 +27,24 @@ import skills
 def test_render_document_is_in_the_tool_catalog():
     assert "render_document" in skills._TOOL_CATALOG
     src = (pathlib.Path(mcp_server.__file__).read_text(encoding="utf-8"))
+    tools_dir = pathlib.Path(mcp_server.__file__).parent / "mcp_tools"
+    src += "\n".join(p.read_text(encoding="utf-8") for p in sorted(tools_dir.glob("*.py")))
     assert "def render_document(" in src, "the MCP tool is not defined"
 
 
 def test_authoring_skills_are_registered():
     reg = skills.SkillRegistry()
     names = set(reg.names())
-    assert {"author", "deck"} <= names, f"got {sorted(names)}"
-    # Both must resolve to a registered skill object.
-    for n in ("author", "deck"):
+    assert {"author"} <= names, f"got {sorted(names)}"
+    # Must resolve to a registered skill object. (deck was removed: author
+    # with format=pptx receives the same deck fragment and renderer.)
+    for n in ("author",):
         assert reg.get(n) is not None
 
 
 def test_author_and_deck_prompts_exist_and_name_the_tool():
     root = pathlib.Path(skills.ROOT)
-    for name in ("author", "deck"):
+    for name in ("author",):
         p = root / "prompts" / f"{name}.md"
         assert p.exists(), f"missing prompt: {p}"
         text = p.read_text(encoding="utf-8")
@@ -346,7 +349,7 @@ def test_author_and_deck_do_not_carry_a_research_toolset():
                     "arxiv_search", "wikipedia_search", "news_search",
                     "openalex_search", "fetch_pdf", "extract_tables",
                     "wayback_fetch", "verify_citations"}
-    for name in ("author", "deck"):
+    for name in ("author",):
         allowed = set(reg.get(name).tools_allowed)
         assert allowed, f"{name} has no tools"
         assert "render_document" in allowed, f"{name} cannot render"

@@ -84,7 +84,11 @@ def _read_json(path: Path) -> dict:
 
 
 def _write_json(path: Path, data: dict) -> None:
-    tmp = path.with_suffix(f".{os.getpid()}.tmp")
+    # Unique per call, not per process: concurrent runs finish from worker
+    # threads, and two writers sharing one tmp name could publish each
+    # other's half-written index.
+    import uuid
+    tmp = path.with_suffix(f".{os.getpid()}-{uuid.uuid4().hex[:8]}.tmp")
     tmp.write_text(json.dumps(data, indent=1), encoding="utf-8")
     os.replace(tmp, path)
 
@@ -140,14 +144,18 @@ def append(sid: str, run_id: str, kind: str, payload: dict | None = None) -> Non
     payload = payload or {}
     line = json.dumps({"t": kind, "at": round(time.time(), 3), **payload},
                       default=str)
-    try:
-        with open(_transcript(sid, run_id), "a", encoding="utf-8") as fh:
-            fh.write(line + "\n")
-    except OSError:
-        # A transcript that cannot be written must not end a live run: the
-        # stream is the user's view, this file is the record.
-        return
+    # The write and the counters move together, under the registry lock: two
+    # producers appending to one transcript (the generator loop and a direct
+    # recorder) must not interleave partial lines, and the frame count the
+    # index reports must count exactly the lines that landed.
     with _LOCK:
+        try:
+            with open(_transcript(sid, run_id), "a", encoding="utf-8") as fh:
+                fh.write(line + "\n")
+        except OSError:
+            # A transcript that cannot be written must not end a live run: the
+            # stream is the user's view, this file is the record.
+            return
         rec = _LIVE.get(run_id)
         if rec is not None:
             rec["frames"] = int(rec.get("frames") or 0) + 1
@@ -229,8 +237,14 @@ def waiting_on(sid: str = "") -> list[dict]:
 def mark_waiting(run_id: str, waiting: bool) -> None:
     with _LOCK:
         rec = _LIVE.get(run_id)
-        if rec is not None:
-            rec["status"] = "waiting" if waiting else "running"
+        if rec is None:
+            return
+        # A stop in flight wins over the gate's bookkeeping: the approval
+        # finally-block used to flip a `stopping` run back to `running`,
+        # resurrecting the live badge over a run that was already ending.
+        if rec.get("status") == "stopping":
+            return
+        rec["status"] = "waiting" if waiting else "running"
 
 
 def _public(rec: dict) -> dict:
@@ -266,9 +280,11 @@ def frames(sid: str, run_id: str, after: int = 0) -> dict:
     path = _transcript(sid, run_id)
     out: list[dict] = []
     bad = 0
+    total = 0
     try:
         with open(path, encoding="utf-8") as fh:
             for i, line in enumerate(fh):
+                total = i + 1
                 if i < after:
                     continue
                 line = line.strip()
@@ -280,9 +296,12 @@ def frames(sid: str, run_id: str, after: int = 0) -> dict:
                     bad += 1
     except OSError:
         return {"frames": [], "error": "no transcript for this run",
-                "run": run_id}
+                "run": run_id, "lines": 0}
     rec = _LIVE.get(run_id)
-    return {"frames": out, "run": run_id, "unreadable": bad,
+    # `lines` is the cursor a follower must advance by: frames.length is NOT
+    # one, because an unreadable line is skipped here but still occupies a
+    # line-offset — following by frame count re-read the tail forever.
+    return {"frames": out, "run": run_id, "unreadable": bad, "lines": total,
             "live": rec is not None,
             "status": (rec or {}).get("status") or "finished"}
 

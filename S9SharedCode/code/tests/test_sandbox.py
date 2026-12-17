@@ -14,6 +14,7 @@ import time
 import pytest
 
 import mcp_server as mcp
+import mcp_tools.coding as _coding
 import sandbox
 
 
@@ -23,7 +24,7 @@ def _python(code: str) -> list[str]:
 
 @pytest.fixture(autouse=True)
 def _isolated_audit(tmp_path, monkeypatch):
-    monkeypatch.setattr(mcp, "_EXEC_AUDIT", tmp_path / "audit.jsonl")
+    monkeypatch.setattr(_coding, "_EXEC_AUDIT", tmp_path / "audit.jsonl")
 
 
 def test_clean_env_drops_credentials(monkeypatch):
@@ -131,7 +132,7 @@ def test_command_guard_refuses_absolute_paths_outside_the_workspace(tmp_path):
 def test_run_command_audits_allowed_and_refused_attempts(tmp_path, monkeypatch):
     audit = tmp_path / "audit.jsonl"
     monkeypatch.setattr(mcp, "SANDBOX", tmp_path)
-    monkeypatch.setattr(mcp, "_EXEC_AUDIT", audit)
+    monkeypatch.setattr(_coding, "_EXEC_AUDIT", audit)
     mcp.run_command("Write-Output ok")
     mcp.run_command("git reset --hard HEAD")
     lines = [json.loads(x) for x in audit.read_text(encoding="utf-8").splitlines()]

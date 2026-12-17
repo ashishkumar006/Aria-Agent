@@ -13,6 +13,7 @@ from pathlib import Path
 import pytest
 
 import mcp_server as mcp
+import mcp_tools.common as _common
 
 
 @pytest.fixture(autouse=True)
@@ -22,6 +23,8 @@ def _tmp_cache(tmp_path, monkeypatch):
     monkeypatch.setattr(mcp, "_CACHE_ENABLED", True)
     mcp._cache_hits = 0
     mcp._cache_misses = 0
+    _common._cache_hits = 0
+    _common._cache_misses = 0
     mcp._inflight.clear()
     yield
     mcp._inflight.clear()

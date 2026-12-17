@@ -359,6 +359,17 @@ class Graph:
                 self.g.add_edge(critic_nid, child_nid)
                 added.append(critic_nid)
 
+        # Duplicate executors: the planner's own sandbox node (just added
+        # above) and this node's static internal_successors sandbox (added
+        # when the CODER completes) are the same run twice. Collapse here,
+        # the one place both shapes pass through, and keep `added` honest —
+        # callers treat it as the list of nodes that now exist.
+        _dups = dedupe_sandbox_nodes(self)
+        if _dups:
+            added = [a for a in added if a not in _dups]
+            print(f"[flow] duplicate sandbox_executor node(s) {_dups} "
+                  f"removed (identical inputs already covered)")
+
         return added
 
 
@@ -571,6 +582,48 @@ def ensure_sandbox_has_code(graph: Graph) -> list[str]:
             for p in preds:
                 if p in graph.g.nodes:
                     graph.g.add_edge(p, s)
+        graph.g.remove_node(nid)
+        removed.append(nid)
+    return removed
+
+
+def dedupe_sandbox_nodes(graph: Graph) -> list[str]:
+    """Remove duplicate `sandbox_executor` nodes wired to identical inputs.
+
+    Live shape (repeatedly): the planner emits `coder -> sandbox_executor`
+    AND coder's static `internal_successors: [sandbox_executor]` splices a
+    second one in during `extend_from` — two executors, same `n:<coder>`
+    input, both dispatched, both recorded. On success that is a wasted run
+    and a duplicate artifact; on failure the same failure is counted twice,
+    which is how one bad snippet became "sandbox failed 3x" and an exhausted
+    skill. The sandbox dispatch ignores node metadata entirely (it runs the
+    upstream code), so identical inputs means identical execution — there is
+    no legitimate second run to preserve. Consumers of a removed duplicate
+    are rewired to the kept node.
+
+    Returns the ids removed, for logging and tests.
+    """
+    removed: list[str] = []
+    seen: dict[frozenset, str] = {}
+    for nid in list(graph.g.nodes):
+        if graph.g.nodes[nid]["skill"] != "sandbox_executor":
+            continue
+        key = frozenset(graph.g.nodes[nid]["inputs"] or [])
+        kept = seen.get(key)
+        if kept is None:
+            seen[key] = nid
+            continue
+        for s in list(graph.g.successors(nid)):
+            ins = list(graph.g.nodes[s]["inputs"] or [])
+            new: list[str] = []
+            for i in ins:
+                r = kept if i == nid else i
+                if r not in new:
+                    new.append(r)
+            graph.g.nodes[s]["inputs"] = new
+            graph.g.remove_edge(nid, s)
+            if kept in graph.g.nodes:
+                graph.g.add_edge(kept, s)
         graph.g.remove_node(nid)
         removed.append(nid)
     return removed
@@ -1684,6 +1737,17 @@ class Executor:
                                   f"{', '.join(_rec_ids)}; waiting nodes "
                                   f"rewired to the plan")
                             store.write_graph(graph.g)
+                        # A recovery plan lands AFTER the orphan guard ran
+                        # above, so it can re-introduce an executor with no
+                        # coder above it (or a duplicate of a surviving one).
+                        # Re-apply both corrections to the spliced graph.
+                        _orphans2 = ensure_sandbox_has_code(graph)
+                        _dups2 = dedupe_sandbox_nodes(graph)
+                        if _orphans2 or _dups2:
+                            print(f"[{nid}] post-splice correction: removed "
+                                  f"sandbox_executor orphans {_orphans2}, "
+                                  f"duplicates {_dups2}")
+                            store.write_graph(graph.g)
                         _added = ensure_authoring_research(
                             graph, query, session_id=session_id)
                         if _added:
@@ -1766,6 +1830,36 @@ class Executor:
                               f"skill={graph.g.nodes[nid]['skill']})")
                         continue
                     failed_skill = graph.g.nodes[nid]["skill"]
+                    # A sandbox executor whose coder already failed (or was
+                    # skipped) has nothing to run. That is the CODER's
+                    # failure — already classified and being recovered on its
+                    # own — not a second, independent sandbox failure.
+                    # Absorb it as skipped: no failure count, no second
+                    # recovery planner queued for a node that never had input.
+                    if (failed_skill == "sandbox_executor"
+                            and (result.error or "").startswith("no code")):
+                        _coders = [
+                            p for p in graph.g.nodes[nid]["inputs"]
+                            if p in graph.g.nodes
+                            and graph.g.nodes[p]["skill"]
+                            in _CODE_PRODUCING_SKILLS]
+                        if _coders and all(
+                                graph.g.nodes[p]["status"]
+                                in ("failed", "skipped") for p in _coders):
+                            _why = ("upstream coder produced no code "
+                                    "(failed/skipped); nothing for the "
+                                    "sandbox to run")
+                            graph.mark(nid, "skipped", error=_why)
+                            store.write_node(NodeState(
+                                node_id=nid, skill=failed_skill,
+                                status="skipped",
+                                inputs=graph.g.nodes[nid]["inputs"],
+                                result=result, prompt_sent=prompt,
+                                started_at=time.time() - result.elapsed_s,
+                                completed_at=time.time(),
+                            ))
+                            print(f"  -> {nid} skipped ({_why})")
+                            continue
                     skill_failures[failed_skill] = (
                         skill_failures.get(failed_skill, 0) + 1)
                     decision = plan_recovery(
@@ -2276,10 +2370,23 @@ class Executor:
                                     if st.get("sections") else ""))
             plural = "s" if len(produced) > 1 else ""
             them = "them" if len(produced) > 1 else "it"
-            formatter_answer = (
+            _receipt = (
                 f"Created {len(produced)} document{plural}.\n\n"
                 + "\n".join(lines)
                 + f"\n\nDownload {them} from the file list above.")
+            _existing = (formatter_answer or "").strip()
+            if (_existing and len(_existing) <= 6000
+                    and not _existing.startswith("Created ")):
+                # A formatter wrote a real answer — figures, findings, the
+                # caveats the user asked to see stated. The receipt is a
+                # file manifest, not a replacement for it: overwriting here
+                # discarded the computed break-even/payback figures in two
+                # live runs. Append, don't erase. (A very long existing
+                # answer is the sectioned formatter pasting the rendered
+                # body back — that one the receipt legitimately replaces.)
+                formatter_answer = _existing + "\n\n---\n\n" + _receipt
+            else:
+                formatter_answer = _receipt
             if _fail_note:
                 formatter_answer = formatter_answer.rstrip() + _fail_note
         elif failed:

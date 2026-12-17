@@ -40,6 +40,7 @@ import os
 import re
 import threading
 import time
+import uuid
 from pathlib import Path
 
 import studio_workspace as _ws
@@ -119,7 +120,7 @@ def _put_blob(bucket: str, data: bytes) -> str:
     path = blob_dir(bucket) / name
     if path.exists():
         return name
-    tmp = path.with_suffix(f".{os.getpid()}.tmp")
+    tmp = path.with_suffix(f".{os.getpid()}-{uuid.uuid4().hex[:8]}.tmp")
     tmp.write_bytes(data)
     os.replace(tmp, path)
     return name
@@ -135,7 +136,9 @@ def _get_blob(bucket: str, name: str) -> bytes | None:
 
 
 def _write_json(path: Path, data: dict) -> None:
-    tmp = path.with_suffix(f".{os.getpid()}.tmp")
+    # Unique per call, not per process: routes run in threads, and two writers
+    # sharing one tmp name could publish each other's half-written index.
+    tmp = path.with_suffix(f".{os.getpid()}-{uuid.uuid4().hex[:8]}.tmp")
     tmp.write_text(json.dumps(data, indent=1), encoding="utf-8")
     os.replace(tmp, path)
 
@@ -201,6 +204,10 @@ def hunks(diff: str) -> list[dict]:
         out.append({
             "id": "h" + hashlib.sha1(f"{key}\x1f{occ}".encode("utf-8")).hexdigest()[:12],
             "index": i,
+            # Which identical copy this is, 0-based. The fingerprint carries it
+            # implicitly; the applier and the editor's anchoring need it
+            # explicitly, or a duplicated block is always matched at copy 0.
+            "occurrence": occ,
             "header": h["header"],
             "old_start": old_start, "old_lines": old_lines,
             "new_start": new_start, "new_lines": new_lines,
@@ -212,12 +219,27 @@ def hunks(diff: str) -> list[dict]:
 
 def find_block(lines: list[str], block: list[str]) -> int | None:
     """Index of the first exact run of `block` in `lines`, or None."""
+    return find_block_nth(lines, block, 0)
+
+
+def find_block_nth(lines: list[str], block: list[str],
+                   occ: int = 0) -> int | None:
+    """Index of the `occ`-th (0-based) exact run of `block`, or None.
+
+    A file can hold the same block twice — two identical helpers, two
+    identical `return` sites with identical context. First-match would apply
+    the second copy's hunk to the first copy, silently. The hunk fingerprint
+    already distinguishes copies by occurrence; the search has to honour the
+    same index or the identity is a lie at apply time."""
     n = len(block)
     if not n or len(lines) < n:
         return None
+    seen = 0
     for i in range(len(lines) - n + 1):
         if lines[i:i + n] == block:
-            return i
+            if seen == occ:
+                return i
+            seen += 1
     return None
 
 
@@ -232,7 +254,13 @@ def apply_block(lines: list[str], h: dict, direction: str) -> tuple[list[str] | 
     """
     want, put = (h["new"], h["old"]) if direction == "revert" else (h["old"], h["new"])
     if want:
-        at = find_block(lines, want)
+        # The occurrence the fingerprint was minted with. Hand-built hunk
+        # dicts (tests, legacy callers) carry none and mean the first copy.
+        try:
+            occ = max(0, int(h.get("occurrence") or 0))
+        except (TypeError, ValueError):
+            occ = 0
+        at = find_block_nth(lines, want, occ)
         if at is None:
             return None, ("this hunk is not in the file any more - it was "
                           "already applied, or the text around it has moved")
@@ -798,6 +826,7 @@ def changes_payload(sid: str, client_path: str = "", abs_for=None) -> dict:
             "checkpoint": entry.get("checkpoint") or "",
             "turn": entry.get("turn") or "",
             "hunks": [{"id": h["id"], "index": h["index"],
+                       "occurrence": h.get("occurrence", 0),
                        "header": h["header"],
                        "old_start": h["old_start"], "old_lines": h["old_lines"],
                        "new_start": h["new_start"], "new_lines": h["new_lines"],
@@ -1031,11 +1060,18 @@ def restore_checkpoint(sid: str, cp_id: str, resolve) -> dict:
         except Exception:
             return None
 
-    # Capture the state a redo would need, inverting each entry. A rename entry
-    # means "restore this path and remove the name it moved to", so its snapshot
-    # has to mean the opposite — put the moved file back and remove this path.
-    # Getting the inversion wrong is not a harmless cosmetic slip: capturing the
-    # removal side as a deletion left a redo that deleted both files.
+    # Preflight and plan, before anything is written. The restore is atomic
+    # for the files this session may touch: every target must resolve and
+    # every snapshot blob must still be on disk, all are staged to temp
+    # files next to their targets, and only then is anything replaced. A
+    # failure while applying rolls the whole set back from the undo
+    # checkpoint captured below, so the workspace is never left holding
+    # half of one checkpoint and half of another. Files outside the
+    # session's folders are skipped (they are not part of the set), and a
+    # rename whose moved file was edited afterwards is left alone for the
+    # same reason it always was: it is somebody's work now, not the
+    # rename's result.
+    plan = []
     for f in files:
         path = str(f.get("path") or "")
         target = _target(f)
@@ -1043,12 +1079,47 @@ def restore_checkpoint(sid: str, cp_id: str, resolve) -> dict:
             skipped.append({"path": path, "reason": "outside this session's folders"})
             continue
         removed_path = str(f.get("removed") or "")
+        rm_target = _undo_target(removed_path, str(f.get("removed_abs") or "")) if removed_path else None
+        rename_unlink = None
+        if removed_path and rm_target is not None and rm_target.is_file():
+            want = str(f.get("removed_sha") or "")
+            if want and sha_of(_read(rm_target) or b"") != want:
+                skipped.append({"path": removed_path,
+                                "reason": "changed after the rename, so "
+                                          "it was left alone"})
+            else:
+                rename_unlink = rm_target
+        existed = bool(f.get("existed"))
+        data_bytes = None
+        if existed:
+            data_bytes = _get_blob(bucket, str(f.get("blob") or ""))
+            if data_bytes is None:
+                failed.append({"path": path,
+                               "reason": "the stored bytes are no longer on disk"})
+        plan.append({"entry": f, "path": path, "target": target,
+                     "existed": existed, "data": data_bytes,
+                     "removed_path": removed_path, "rm_target": rm_target,
+                     "rename_unlink": rename_unlink, "tmp": None})
+    if failed:
+        return {"ok": False, "atomic": True, "checkpoint": cp_id,
+                "name": found.get("name"), "restored": [], "removed": [],
+                "failed": failed, "skipped": skipped, "acted": acted(sid),
+                "undo": {"id": "", "turn": undo_turn,
+                         "name": f"before restoring {found.get('name')}"}}
+
+    # Capture the state a redo would need, inverting each entry. A rename entry
+    # means "restore this path and remove the name it moved to", so its snapshot
+    # has to mean the opposite — put the moved file back and remove this path.
+    # Getting the inversion wrong is not a harmless cosmetic slip: capturing the
+    # removal side as a deletion left a redo that deleted both files.
+    for e in plan:
+        path, target = e["path"], e["target"]
+        removed_path, rm_target = e["removed_path"], e["rm_target"]
         if not removed_path:
             current = _read(target)
             checkpoint_record(sid, undo_turn, path, current,
                               current is not None, str(target))
             continue
-        rm_target = _undo_target(removed_path, str(f.get("removed_abs") or ""))
         current = _read(target)
         if rm_target is None:
             checkpoint_record(sid, undo_turn, path, current,
@@ -1069,53 +1140,96 @@ def restore_checkpoint(sid: str, cp_id: str, resolve) -> dict:
     _cp_set_capture(bucket, undo_turn,
                     "undo" if str(found.get("capture") or "") == "redo" else "redo")
 
-    for f in files:
-        path = str(f.get("path") or "")
-        target = _target(f)
-        if target is None:
-            continue
-        # A rename has a second half: the name the file moved to. Undo it only
-        # when the file still holds what the rename put there — an edit after
-        # the rename means this is now somebody's work, not the rename's result.
-        removed_path = str(f.get("removed") or "")
-        if removed_path:
-            rm_target = _undo_target(removed_path, str(f.get("removed_abs") or ""))
-            if rm_target is not None and rm_target.is_file():
-                want = str(f.get("removed_sha") or "")
-                if want and sha_of(_read(rm_target) or b"") != want:
-                    skipped.append({"path": removed_path,
-                                    "reason": "changed after the rename, so "
-                                              "it was left alone"})
-                else:
-                    try:
-                        rm_target.unlink()
-                    except OSError as exc:
-                        failed.append({"path": removed_path, "reason": str(exc)})
-                    else:
-                        removed.append(removed_path)
-        data_bytes = _get_blob(bucket, str(f.get("blob") or ""))
-        if not f.get("existed"):
+    def _discard_staged():
+        for e in plan:
+            tmp = e.get("tmp")
+            if tmp is not None:
+                try:
+                    tmp.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                e["tmp"] = None
+
+    def _rollback():
+        # Put every file the undo checkpoint captured back exactly as it was
+        # before this restore touched it. Best effort per file: the caller
+        # already knows the restore failed, and the undo checkpoint itself
+        # remains listed, so a second attempt stays possible.
+        undo_cp = next((c for c in _cp_load(bucket)["checkpoints"]
+                        if c.get("turn") == undo_turn), None)
+        if not undo_cp:
+            return
+        for uf in (undo_cp.get("files") or []):
+            if not isinstance(uf, dict):
+                continue
+            utarget = _target(uf)
+            if utarget is None:
+                continue
             try:
-                if target.is_file():
-                    target.unlink()
-            except OSError as exc:
-                failed.append({"path": path, "reason": str(exc)})
-            else:
-                restored.append(path)
-            continue
-        if data_bytes is None:
-            failed.append({"path": path,
-                           "reason": "the stored bytes are no longer on disk"})
+                if uf.get("existed"):
+                    ub = _get_blob(bucket, str(uf.get("blob") or ""))
+                    if ub is None:
+                        continue
+                    utmp = utarget.with_name(f".{utarget.name}.aria-rollback-{os.getpid()}")
+                    utmp.write_bytes(ub)
+                    os.replace(utmp, utarget)
+                elif utarget.is_file():
+                    utarget.unlink()
+            except OSError:
+                pass
+
+    # Stage every replacement beside its target first. os.replace within one
+    # directory is atomic, so staging is what makes the apply loop below a
+    # sequence of replacements that cannot fail halfway for a missing blob
+    # or an uncreatable folder.
+    stage_failed = []
+    for idx, e in enumerate(plan):
+        if not e["existed"]:
             continue
         try:
-            target.parent.mkdir(parents=True, exist_ok=True)
-            tmp = target.with_name(f".{target.name}.aria-cp-{os.getpid()}")
-            tmp.write_bytes(data_bytes)
-            os.replace(tmp, target)
+            e["target"].parent.mkdir(parents=True, exist_ok=True)
+            tmp = e["target"].with_name(f".{e['target'].name}.aria-cp-{os.getpid()}-{idx}")
+            tmp.write_bytes(e["data"])
+            e["tmp"] = tmp
         except OSError as exc:
-            failed.append({"path": path, "reason": str(exc)})
-        else:
-            restored.append(path)
+            stage_failed.append({"path": e["path"], "reason": str(exc)})
+    if stage_failed:
+        _discard_staged()
+        return {"ok": False, "atomic": True, "checkpoint": cp_id,
+                "name": found.get("name"), "restored": [], "removed": [],
+                "failed": stage_failed, "skipped": skipped,
+                "acted": acted(sid),
+                "undo": {"id": undo_id, "turn": undo_turn,
+                         "name": f"before restoring {found.get('name')}"}}
+
+    apply_failed = []
+    current_entry = None
+    try:
+        for e in plan:
+            current_entry = e
+            if e["rename_unlink"] is not None and e["rename_unlink"].is_file():
+                e["rename_unlink"].unlink()
+                removed.append(e["removed_path"])
+            if not e["existed"]:
+                if e["target"].is_file():
+                    e["target"].unlink()
+                restored.append(e["path"])
+                continue
+            os.replace(e["tmp"], e["target"])
+            e["tmp"] = None
+            restored.append(e["path"])
+    except OSError as exc:
+        apply_failed.append({"path": current_entry["path"] if current_entry else "",
+                             "reason": str(exc)})
+    if apply_failed:
+        _discard_staged()
+        _rollback()
+        return {"ok": False, "atomic": True, "rolled_back": True,
+                "checkpoint": cp_id, "name": found.get("name"),
+                "restored": [], "removed": [], "failed": apply_failed,
+                "skipped": skipped, "acted": acted(sid),
+                "undo": {"id": undo_id, "turn": undo_turn,
+                         "name": f"before restoring {found.get('name')}"}}
 
     # Anything still pending review for those paths now describes a file that
     # no longer differs from its own snapshot; leaving the marks up would offer

@@ -437,6 +437,35 @@ def test_evaluate_is_bounded_and_reports_its_own_cap(browser):
     assert small["ok"] and small["result"] == "2", small
 
 
+def test_closing_a_tab_rekeys_the_snapshots_of_the_tabs_above_it():
+    """Snapshots are keyed by page index. Closing tab 0 shifts every page
+    down one; without rekeying, tab 1's snapshot stays filed under index 1
+    (now a different page) and `act()` would click marks from the wrong
+    page — the epoch is browser-wide, so nothing would refuse it."""
+    import asyncio
+
+    class FakePage:
+        def __init__(self, name):
+            self.name = name
+            self.url = f"http://x/{name}"
+            self.closed = False
+
+        async def close(self):
+            self.closed = True
+
+    b = B.Browser("s-rekey")
+    b.pages = [FakePage("a"), FakePage("b"), FakePage("c")]
+    b.rings = [B.Ring(4), B.Ring(4), B.Ring(4)]
+    b.net = [B.Ring(4), B.Ring(4), B.Ring(4)]
+    b.snapshots = {0: "snap-a", 1: "snap-b", 2: "snap-c"}
+    b.active = 2
+    out = asyncio.run(b.tab_close(0))
+    assert out["ok"], out
+    assert b.pages[0].url.endswith("/b") and b.pages[1].url.endswith("/c")
+    assert b.snapshots == {0: "snap-b", 1: "snap-c"}, b.snapshots
+    assert b.active == 1, b.active
+
+
 def test_the_idle_sweep_closes_a_browser_nobody_is_using(monkeypatch):
     """An idle Chromium is a process, a network stack and a cookie jar."""
     B.close_all()

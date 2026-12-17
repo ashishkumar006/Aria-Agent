@@ -33,7 +33,7 @@ export function BrowserPane({ sid, onFocusChange }: {
   onFocusChange?: (running: boolean) => void;
 }) {
   const [status, setStatus] = useState<StudioBrowserStatus | null>(null);
-  const [view] = useState<'live' | 'console' | 'network' | 'shots'>('live');
+  const [view, setView] = useState<'live' | 'console' | 'network' | 'shots'>('live');
   const [frame, setFrame] = useState<string>('');
   const [, setFrameUrl] = useState('');
   const [streamErr, setStreamErr] = useState('');
@@ -47,19 +47,32 @@ export function BrowserPane({ sid, onFocusChange }: {
   const [, setNote] = useState('');
   const [pick, setPick] = useState<StudioBrowserShot | null>(null);
   const abort = useRef<AbortController | null>(null);
+  /* Refs for the two values refreshStatus reads but must not depend on:
+     the parent hands an inline arrow per render, and the URL bar holds the
+     person's half-typed address. Either in the dep list re-ran the status
+     effect (a fetch) on every parent render / keystroke. */
+  const onFocusRef = useRef(onFocusChange);
+  onFocusRef.current = onFocusChange;
+  const statusRef = useRef<StudioBrowserStatus | null>(null);
 
   const refreshStatus = useCallback(async () => {
     try {
       const s = await api.studioBrowserStatus(sid);
       setStatus(s);
-      onFocusChange?.(!!s.running);
-      if (s.running && s.url && !urlBar) setUrlBar(s.url);
+      statusRef.current = s;
+      onFocusRef.current?.(!!s.running);
+      /* Fill the bar from the page only while it is still empty — a
+         functional update, so typing never has to be a dependency (and a
+         refresh can never clobber text being typed). */
+      if (s.running && s.url) setUrlBar((cur) => cur || s.url || cur);
       return s;
     } catch (e) {
-      setStatus({ running: false, error: e instanceof Error ? e.message : String(e) });
+      const failed = { running: false, error: e instanceof Error ? e.message : String(e) };
+      setStatus(failed);
+      statusRef.current = failed;
       return null;
     }
-  }, [sid, urlBar, onFocusChange]);
+  }, [sid]);
 
   useEffect(() => { void refreshStatus(); }, [refreshStatus]);
 
@@ -81,7 +94,9 @@ export function BrowserPane({ sid, onFocusChange }: {
           setFrameUrl(f.url || '');
         } else if (kind === 'unsupported') {
           setCasting(false);
-          setStreamErr(status?.running
+          /* Read through the ref: this callback is memoised on `sid` alone,
+             so a closed-over `status` would be the status from mount. */
+          setStreamErr(statusRef.current?.running
             ? 'This browser cannot be viewed live here. The agent can still file screenshots.'
             : 'No browser is open in this session yet. Type an address above to start one, '
               + 'or ask the agent to open a page — it is the same browser either way.');
@@ -101,14 +116,19 @@ export function BrowserPane({ sid, onFocusChange }: {
     }
   }, [sid]);
 
+  /* Depend on the two booleans the decision actually needs, not the status
+     object: every refreshStatus replaces it, and restarting the screencast
+     on each one tore the stream down and redialled it for no reason. */
+  const statusReady = !!status;
+  const statusDisabled = !!status?.disabled;
   useEffect(() => {
     // Wait for the first status: opening the stream before it answers means
     // dialling `/view` for a browser the flag says does not exist.
-    if (!status || status.disabled) return undefined;
+    if (!statusReady || statusDisabled) return undefined;
     if (view !== 'live') { abort.current?.abort(); setCasting(false); return undefined; }
     void startStream();
     return () => abort.current?.abort();
-  }, [view, startStream, status]);
+  }, [view, startStream, statusReady, statusDisabled]);
 
   const loadEvents = useCallback(async (kind: 'console' | 'network') => {
     try {
@@ -197,12 +217,12 @@ export function BrowserPane({ sid, onFocusChange }: {
      no kill switch, so nothing that needs a browser is rendered at all. */
   if (s.disabled) {
     return (
-      <div className="flex min-h-0 flex-1 items-center justify-center p-6">
-        <p className="max-w-[46ch] text-center text-[12px] leading-relaxed text-zinc-muted">
+      <div className="flex min-h-0 flex-1 items-center justify-center p-4">
+        <p className="max-w-[46ch] text-center font-mono text-[11px] leading-relaxed text-zinc-muted">
           <span className="text-zinc-200">Browser tools are off.</span> The
           agent has no browser verbs, so there is nothing to watch, take over or
           prove. Switch{' '}
-          <span className="font-mono text-[11px] text-zinc-300">browser.tools</span>{' '}
+          <span className="text-violet-300">browser.tools</span>{' '}
           on and restart the agent to give this session a Chromium.
         </p>
       </div>
@@ -210,51 +230,77 @@ export function BrowserPane({ sid, onFocusChange }: {
   }
 
   return (
-    <div className="flex min-h-0 flex-1 flex-col text-[12px]">
+    <div className="flex min-h-0 flex-1 flex-col font-mono text-[11px]">
       {/* The URL bar is the takeover. It drives the same browser the agent is
           holding, which is the only reason "take over" means anything here. */}
       <div className="flex flex-none items-center gap-1 px-2 py-1.5">
         <button type="button" onClick={() => void tabOp('back')} disabled={busy}
                 aria-label="Back" title="Back"
-                className="flex h-6 w-6 flex-none items-center justify-center rounded-md text-zinc-400 hover:bg-white/5 hover:text-zinc-100 disabled:opacity-30">
-          <ArrowLeft size={13} />
+                className="flex h-5 w-5 flex-none items-center justify-center rounded-sm text-zinc-400 hover:bg-white/5 hover:text-zinc-200 disabled:opacity-30 transition-colors duration-150">
+          <ArrowLeft size={11} />
         </button>
         <button type="button" onClick={() => void tabOp('forward')} disabled={busy}
                 aria-label="Forward" title="Forward"
-                className="flex h-6 w-6 flex-none items-center justify-center rounded-md text-zinc-400 hover:bg-white/5 hover:text-zinc-100 disabled:opacity-30">
-          <ArrowRight size={13} />
+                className="flex h-5 w-5 flex-none items-center justify-center rounded-sm text-zinc-400 hover:bg-white/5 hover:text-zinc-200 disabled:opacity-30 transition-colors duration-150">
+          <ArrowRight size={11} />
         </button>
         <button type="button" onClick={() => void tabOp('reload')} disabled={busy}
                 aria-label="Reload" title="Reload"
-                className="flex h-6 w-6 flex-none items-center justify-center rounded-md text-zinc-400 hover:bg-white/5 hover:text-zinc-100 disabled:opacity-30">
-          <RefreshCw size={13} />
+                className="flex h-5 w-5 flex-none items-center justify-center rounded-sm text-zinc-400 hover:bg-white/5 hover:text-zinc-200 disabled:opacity-30 transition-colors duration-150">
+          <RefreshCw size={11} />
         </button>
         <input value={urlBar}
                onChange={(e) => setUrlBar(e.target.value)}
                onKeyDown={(e) => { if (e.key === 'Enter') void navigate(); }}
                placeholder="Search or enter a URL"
                aria-label="Browser address"
-               className="min-w-0 flex-1 rounded-md border border-glass-border bg-surface-1 px-2 py-1 text-[12px] outline-none" />
+               className="min-w-0 flex-1 rounded-sm border border-white/10 bg-black/40 px-2 py-1 font-mono text-[11px] outline-none focus:border-violet-400/60" />
       </div>
 
       {tabs > 1 && (
-        <div className="flex flex-none items-center gap-1 overflow-x-auto border-b border-glass-border px-2 py-1">
+        <div className="flex flex-none items-center gap-1 overflow-x-auto border-b border-white/10 px-2 py-1">
           {Array.from({ length: tabs }).map((_x, i) => (
-            <button key={i} type="button"
-                    onClick={() => void tabOp('select', i)}
-                    aria-pressed={i === (s.active || 0)}
-                    className={'flex flex-none items-center gap-1 rounded border px-1.5 py-0.5 text-[11px] '
-                      + (i === (s.active || 0)
-                        ? 'border-white/30 bg-white/[0.06] text-zinc-100'
-                        : 'border-glass-border text-zinc-muted hover:bg-white/5')}>
-              tab {i + 1}
-              <span role="button" aria-label={`Close tab ${i + 1}`}
-                    onClick={(e) => { e.stopPropagation(); void tabOp('close', i); }}
-                    className="flex h-4 w-4 items-center justify-center rounded hover:bg-white/10 hover:text-danger"><X size={11} /></span>
-            </button>
+            <div key={i}
+                 className={'flex flex-none items-center gap-0.5 rounded-sm border px-1.5 py-0.5 font-mono text-[10px] '
+                   + (i === (s.active || 0)
+                     ? 'border-violet-400 bg-violet-400/10 text-violet-300'
+                     : 'border-white/10 text-zinc-400 hover:bg-white/5')}>
+              <button type="button"
+                      onClick={() => void tabOp('select', i)}
+                      aria-pressed={i === (s.active || 0)}>
+                tab {i + 1}
+              </button>
+              <button type="button" aria-label={`Close tab ${i + 1}`}
+                      onClick={() => void tabOp('close', i)}
+                      className="flex h-5 w-5 items-center justify-center rounded-sm hover:bg-white/10 hover:text-red-400 transition-colors duration-150"><X size={10} /></button>
+            </div>
           ))}
         </div>
       )}
+
+      {/* Evidence views: the agent's console/network/screenshots, switchable
+          without going through the agent. The stream stops off-Live (the
+          effect above aborts it); each view loads its own data on select. */}
+      <div className="flex flex-none items-center gap-1 border-b border-white/10 px-2 py-1" role="tablist" aria-label="Browser evidence views">
+        {([
+          { id: 'live', label: 'Live' },
+          { id: 'console', label: events.length ? `Console (${events.length})` : 'Console' },
+          { id: 'network', label: 'Network' },
+          { id: 'shots', label: shots.length ? `Shots (${shots.length})` : 'Shots' },
+        ] as const).map((v) => (
+          <button key={v.id} type="button" role="tab" aria-selected={view === v.id}
+                  onClick={() => setView(v.id)}
+                  className={'rounded-sm border px-2 py-0.5 font-mono text-[10.5px] transition-colors duration-150 '
+                    + (view === v.id
+                      ? 'border-violet-400 bg-violet-400/10 text-violet-300'
+                      : 'border-white/10 text-zinc-400 hover:bg-white/5 hover:text-zinc-200')}>
+            {v.label}
+          </button>
+        ))}
+        {view === 'console' && !!dropped && (
+          <span className="ml-auto text-[10px] text-amber-300">{dropped} dropped</span>
+        )}
+      </div>
 
       <div className="min-h-0 flex-1 overflow-auto">
         {view === 'live' && (
@@ -274,7 +320,7 @@ export function BrowserPane({ sid, onFocusChange }: {
               /* One empty state, not three. The box used to sit under a
                  paragraph and above a "not streaming" line, all saying that
                  nothing is open. */
-              <div className="flex min-h-[220px] w-full flex-col items-center justify-center gap-2 rounded-md border border-dashed border-glass-border px-6 text-center text-[12px] leading-relaxed text-zinc-muted">
+              <div className="flex min-h-[200px] w-full flex-col items-center justify-center gap-1.5 rounded-sm border border-dashed border-white/10 px-4 text-center font-mono text-[11px] leading-relaxed text-zinc-muted">
                 {streamErr || (s.running
                   ? 'waiting for the page to paint…'
                   : 'No page is open. Type an address above, or ask the agent to check one — it is the same browser either way.')}
@@ -284,15 +330,15 @@ export function BrowserPane({ sid, onFocusChange }: {
         )}
 
         {view === 'console' && (
-          <ul className="divide-y divide-glass-border">
+          <ul className="divide-y divide-white/5">
             {events.map((e, i) => (
-              <li key={i} className="flex gap-2 px-2 py-1">
-                <span className={'flex-none text-[11px] '
-                  + (e.level === 'error' ? 'text-danger'
-                    : e.level === 'warning' ? 'text-warn' : 'text-zinc-muted')}>
+              <li key={i} className="flex gap-1.5 px-2 py-1">
+                <span className={'flex-none font-mono text-[10px] '
+                  + (e.level === 'error' ? 'text-red-400'
+                    : e.level === 'warning' ? 'text-amber-300' : 'text-zinc-400')}>
                   {e.type === 'pageerror' ? 'uncaught' : (e.level || 'log')}
                 </span>
-                <span className="min-w-0 flex-1 break-words text-zinc-300">{e.text}</span>
+                <span className="min-w-0 flex-1 break-words font-mono text-[11px] text-zinc-200">{e.text}</span>
               </li>
             ))}
             {!events.length && (
@@ -302,7 +348,7 @@ export function BrowserPane({ sid, onFocusChange }: {
               </li>
             )}
             {!!dropped && (
-              <li className="px-2 py-1 text-[11px] text-warn">
+              <li className="px-2 py-1 text-[11px] text-amber-300">
                 {dropped} earlier message(s) were pushed out of the ring
               </li>
             )}
@@ -310,16 +356,16 @@ export function BrowserPane({ sid, onFocusChange }: {
         )}
 
         {view === 'network' && (
-          <ul className="divide-y divide-glass-border">
+          <ul className="divide-y divide-white/5">
             {events.map((e, i) => (
               <li key={i} className="flex gap-2 px-2 py-1">
                 <span className={'flex-none font-mono text-[11px] '
-                  + ((e.status || 0) >= 400 ? 'text-danger'
+                  + ((e.status || 0) >= 400 ? 'text-red-400'
                     : e.status ? 'text-zinc-muted' : 'text-zinc-muted')}>
                   {e.status ?? '…'}
                 </span>
-                <span className="flex-none text-[11px] text-zinc-muted">{e.method}</span>
-                <span className="min-w-0 flex-1 truncate text-zinc-300" title={e.url}>
+                <span className="flex-none font-mono text-[10px] text-zinc-400">{e.method}</span>
+                <span className="min-w-0 flex-1 truncate font-mono text-[11px] text-zinc-200" title={e.url}>
                   {e.url}
                 </span>
               </li>
@@ -335,12 +381,12 @@ export function BrowserPane({ sid, onFocusChange }: {
             {pick && (
               <div className="mb-2">
                 <img src={pick.url} alt={`Screenshot ${pick.name}`}
-                     className="max-h-[420px] w-auto max-w-full rounded-md border border-glass-border" />
-                <p className="text-[11px] text-zinc-muted">
+                     className="max-h-[420px] w-auto max-w-full rounded-sm border border-white/10" />
+                <p className="font-mono text-[11px] text-zinc-muted leading-snug">
                   {pick.name} · {Math.round(pick.bytes / 1024)} KB ·
                   served from the session artifact dir
                   <button type="button" onClick={() => setPick(null)}
-                          className="ml-2 rounded-md border border-glass-border px-1.5 py-0.5 hover:bg-white/5">
+                          className="ml-2 rounded-sm border border-white/10 px-1.5 py-0.5 hover:bg-white/5 transition-colors duration-150">
                     back
                   </button>
                 </p>
@@ -350,16 +396,16 @@ export function BrowserPane({ sid, onFocusChange }: {
               <div className="grid grid-cols-3 gap-2">
                 {shots.map((sh) => (
                   <button key={sh.name} type="button" onClick={() => setPick(sh)}
-                          className="overflow-hidden rounded-md border border-glass-border hover:border-white/30">
+                          className="overflow-hidden rounded-sm border border-white/10 hover:border-white/30 transition-colors duration-150">
                     <img src={sh.url} alt="" loading="lazy"
                          className="h-[70px] w-full object-cover object-top" />
-                    <span className="block truncate px-1 py-0.5 text-[11px] text-zinc-muted">
+                    <span className="block truncate px-1 py-0.5 font-mono text-[10.5px] text-zinc-muted">
                       {new Date(sh.at * 1000).toLocaleTimeString()}
                     </span>
                   </button>
                 ))}
                 {!shots.length && (
-                  <p className="col-span-3 text-[12px] text-zinc-muted">
+                  <p className="col-span-3 font-mono text-[11px] text-zinc-muted">
                     no screenshots filed yet. Every browser action can leave
                     one, and the agent is told to prove what it claims.
                   </p>

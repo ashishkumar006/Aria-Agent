@@ -695,7 +695,12 @@ class Browser:
         self.pages.pop(i)
         self.rings.pop(i)
         self.net.pop(i)
-        self.snapshots.pop(i, None)
+        # Snapshots are keyed by page INDEX, and every page above `i` just
+        # shifted down one — rekey them, or tab 2's snapshot stays filed
+        # under tab 1 and `act()` can click marks taken on another page
+        # (the epoch is browser-wide, so nothing would refuse it).
+        self.snapshots = {(k - 1 if k > i else k): v
+                          for k, v in self.snapshots.items() if k != i}
         self.active = max(0, min(self.active, len(self.pages) - 1))
         self.touch()
         return {"ok": True, "tabs": len(self.pages), "active": self.active}
@@ -878,6 +883,11 @@ def get(sid: str, root: Path | None = None, headed: bool | None = None) -> Brows
     """
     if not _valid_sid(sid):
         raise ValueError(f"not a usable session id: {sid!r}")
+    # The sweeper is started at import in agent_server only when the flag
+    # was already on at boot; flags are read per request, so a browser
+    # opened after a runtime flip would otherwise never be reaped. This is
+    # idempotent (one thread, ever) and cheap on the hot path.
+    start_sweeper()
     with _LOCK:
         b = _SESSIONS.get(sid)
         if b is not None and b.context is not None:

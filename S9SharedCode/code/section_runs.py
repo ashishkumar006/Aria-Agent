@@ -41,7 +41,16 @@ async def run_skill_direct(skill_name: str, query: str, *,
     except Exception:
         pass
     registry = SkillRegistry()
-    skill = registry.get(skill_name)
+    try:
+        skill = registry.get(skill_name)
+    except KeyError:
+        # A removed/dormant section skill (part_*/app_* were unregistered)
+        # must fail as a result, not raise through the endpoint: callers
+        # like require_success turn this into a clean SectionRunError and
+        # the Apps/Parts endpoints answer 422 with the reason.
+        return AgentResult(
+            success=False, agent_name=skill_name,
+            error=f"skill '{skill_name}' is not registered (removed)"), sid
     node_id = "n:1"
     meta = dict(metadata or {})
     nodes = {

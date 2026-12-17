@@ -556,10 +556,12 @@ class TestRunToolLoop:
         # stream_chat() is a closed signature; a kwarg it cannot honour
         # (cache_system leaked here once) raises TypeError before the model
         # ever runs — the turn ends with the stall note, never an answer.
+        # `reasoning` joined the locked signature when thinking-effort
+        # forwarding reached stream_chat (gateway.py); cache_system has not.
         assert set(seen[0]) <= {"messages", "tools", "tool_choice",
                                 "provider", "model", "max_tokens",
                                 "temperature", "agent", "session",
-                                "route_affinity"}
+                                "route_affinity", "reasoning"}
         assert "cache_system" not in seen[0]
         assert [e[0] for e in events] == ["text", "text"]
         assert events[0][1]["delta"] == "Here is your answer."

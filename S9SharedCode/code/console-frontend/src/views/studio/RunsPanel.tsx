@@ -1,10 +1,11 @@
-import { useCallback, useEffect, useMemo, useState, type ReactNode } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { api, type StudioRun, type StudioRunCost, type StudioRunFrame } from '../../api';
 import {
   ArrowLeft, CheckCircle2, ChevronRight, Circle, Loader2, MinusCircle,
   OctagonX, Square, XCircle,
 } from 'lucide-react';
 import { Label, Panel } from './chrome';
+import { Empty } from './ui';
 
 /* The RUNS panel: the log of every agent run this session holds.
  *
@@ -21,7 +22,7 @@ import { Label, Panel } from './chrome';
  * day the timeline and the disk disagree and the disk has to win. */
 
 const STATUS_META: Record<string, { label: string; cls: string; glyph: () => ReactNode }> = {
-  running: { label: 'running', cls: 'border-info/40 bg-info/10 text-info', glyph: () => <Loader2 size={11} className="animate-spin" /> },
+  running: { label: 'running', cls: 'border-violet-400/40 bg-violet-400/10 text-violet-300', glyph: () => <Loader2 size={11} className="animate-spin" /> },
   waiting: { label: 'waiting for you', cls: 'border-warn/40 bg-warn-dim text-warn', glyph: () => <Square size={10} /> },
   stopping: { label: 'stopping', cls: 'border-warn/40 bg-warn-dim text-warn', glyph: () => <Loader2 size={11} className="animate-spin" /> },
   finished: { label: 'finished', cls: 'border-ok/30 bg-ok-dim text-ok', glyph: () => <CheckCircle2 size={11} /> },
@@ -137,6 +138,18 @@ export function buildEvents(frames: StudioRunFrame[]): Ev[] {
   return out;
 }
 
+/** Append one follow batch to what is on screen, without duplicating the
+ *  overlap. `offset` is the transcript LINE cursor the batch was fetched
+ *  from; `prev` may already hold frames past it (a poll that resolved late,
+ *  after a newer one landed), and those must be sliced off the batch rather
+ *  than appended twice. Pure so the race is testable without timers. */
+export function appendRunFrames<T>(prev: T[], batch: T[], offset: number): T[] {
+  if (!batch.length) return prev;
+  const have = Math.max(0, prev.length - offset);
+  if (have >= batch.length) return prev;
+  return [...prev, ...batch.slice(have)];
+}
+
 const fmtArgs = (args: unknown): string => {
   if (args === null || args === undefined) return '';
   if (typeof args === 'string') return args;
@@ -161,15 +174,31 @@ export function RunsPanel({ sid, runs, live }: {
   const sel = useMemo(() => runs.find((r) => r.id === selected) || null, [runs, selected]);
   const selLive = sel ? (sel.status === 'running' || sel.status === 'waiting' || sel.status === 'stopping') : false;
 
+  /* The follow cursor lives in refs, not in the effect's dependency list.
+     The old poll closed over `frames.length`, so two overlapping polls
+     fetched with the same `after=` and appended the same batch twice — and
+     every append re-created the interval, letting a slow earlier poll land
+     after a newer one. One in-flight guard plus a line-offset cursor (the
+     server's `lines`, not the frame count — an unreadable line is skipped
+     in the frames but still occupies a line) makes duplicates impossible. */
+  const offsetRef = useRef(0);
+  const inFlightRef = useRef(false);
+  const genRef = useRef(0);
+
   useEffect(() => {
+    genRef.current += 1;
+    offsetRef.current = 0;
+    inFlightRef.current = false;
     if (!selected) { setFrames([]); setFramesFor(''); setFramesErr(''); setFramesLive(false); return; }
     if (framesFor === selected) return;
     let cancelled = false;
+    const gen = genRef.current;
     setFrames([]); setFramesErr('');
     api.studioRunFrames(sid, selected)
       .then((r) => {
-        if (cancelled) return;
+        if (cancelled || genRef.current !== gen) return;
         setFrames(r?.frames || []);
+        offsetRef.current = r?.lines ?? (r?.frames?.length || 0);
         setFramesFor(selected);
         setFramesLive(!!r?.live || selLive);
         if (r?.error) setFramesErr(String(r.error));
@@ -184,18 +213,25 @@ export function RunsPanel({ sid, runs, live }: {
      diff or an argument list, and the append carries an offset so nothing
      already on screen is re-parsed. */
   useEffect(() => {
-    if (!selected || !framesLive) return;
+    if (!selected || !framesLive) return undefined;
+    const gen = genRef.current;
     const t = window.setInterval(() => {
-      api.studioRunFrames(sid, selected, frames.length)
+      if (inFlightRef.current || genRef.current !== gen) return;
+      inFlightRef.current = true;
+      const off = offsetRef.current;
+      api.studioRunFrames(sid, selected, off)
         .then((r) => {
+          if (genRef.current !== gen) return;
           const batch = r?.frames || [];
-          if (batch.length) setFrames((prev) => [...prev, ...batch]);
+          if (batch.length) setFrames((prev) => appendRunFrames(prev, batch, off));
+          offsetRef.current = r?.lines ?? (off + batch.length);
           setFramesLive(!!r?.live);
         })
-        .catch(() => { /* a missed beat; the next one lands */ });
+        .catch(() => { /* a missed beat; the next one lands */ })
+        .finally(() => { if (genRef.current === gen) inFlightRef.current = false; });
     }, 1500);
     return () => window.clearInterval(t);
-  }, [sid, selected, framesLive, frames.length]);
+  }, [sid, selected, framesLive]);
 
   useEffect(() => {
     if (!selected) { setCost(null); return; }
@@ -222,36 +258,36 @@ export function RunsPanel({ sid, runs, live }: {
     const t0 = frames.length && Number(frames[0].at) ? Number(frames[0].at) : 0;
     return (
       <div className="flex min-h-0 flex-1 flex-col">
-        <div className="flex flex-none items-center gap-1.5 border-b border-glass-border px-2 py-1.5">
+        <div className="flex flex-none items-center gap-1 border-b border-glass-border px-2 py-1">
           <button type="button" onClick={() => setSelected(null)}
                   aria-label="Back to the runs list" title="Back to the runs list"
-                  className="flex h-6 w-6 flex-none items-center justify-center rounded-md text-zinc-500 transition-colors hover:bg-white/5 hover:text-zinc-100">
-            <ArrowLeft size={13} />
+                  className="flex h-5 w-5 flex-none items-center justify-center rounded-sm text-zinc-400 transition-colors duration-150 hover:bg-white/5 hover:text-zinc-200">
+            <ArrowLeft size={11} />
           </button>
           <Label>Run</Label>
-          <span className="min-w-0 flex-1 truncate font-mono text-[10.5px] text-zinc-muted" title={sel.id}>{sel.id}</span>
+          <span className="min-w-0 flex-1 truncate font-mono text-[11px] text-zinc-muted" title={sel.id}>{sel.id}</span>
           {(sel.status === 'running' || sel.status === 'waiting') && (
             <button type="button" onClick={stopSelected}
                     title="Stop this run at its next hop — the loop stops buying model calls"
-                    className="flex h-6 items-center gap-1 rounded-md border border-danger/40 bg-danger-dim px-2 text-[10.5px] font-semibold text-danger transition-colors hover:bg-danger/20">
+                    className="flex h-5 items-center gap-1 rounded-sm border border-danger/40 bg-danger-dim px-2 font-mono text-[11px] font-semibold text-danger transition-colors duration-150 hover:bg-danger/20">
               <Square size={9} fill="currentColor" /> stop
             </button>
           )}
         </div>
 
-        <div className="min-h-0 flex-1 overflow-auto px-3 pb-4 pt-2">
+        <div className="min-h-0 flex-1 overflow-auto px-3 pb-3 pt-1">
           {/* The question this run answered, verbatim — the thing the list was about. */}
-          <p className="whitespace-pre-wrap text-[12px] leading-relaxed text-zinc-200">{sel.question}</p>
+          <p className="whitespace-pre-wrap font-mono text-[11px] leading-relaxed text-zinc-200">{sel.question}</p>
 
           {/* Summary facts, one grid, every number real. Cost is the gateway's
               ledger or an explicit unknown — never $0.00 dressed up as free. */}
-          <Panel className="mt-2 px-3 py-2">
+          <Panel className="mt-2 px-3 py-1.5">
             <div className="flex items-center gap-2">
               <span className={'flex items-center gap-1 rounded-full border px-2 py-0.5 text-[9.5px] font-bold uppercase tracking-[0.12em] ' + meta.cls}>
                 {meta.glyph()} {meta.label}
               </span>
               {sel.model && <span className="min-w-0 flex-1 truncate font-mono text-[10px] text-zinc-muted" title={sel.model}>{sel.model}</span>}
-              {sel.provider && <span className="flex-none font-mono text-[9.5px] text-zinc-600">{sel.provider}</span>}
+              {sel.provider && <span className="flex-none font-mono text-[9.5px] text-zinc-400">{sel.provider}</span>}
             </div>
             <dl className="mt-2 grid grid-cols-2 gap-x-3 gap-y-1.5">
               {[
@@ -277,7 +313,7 @@ export function RunsPanel({ sid, runs, live }: {
                     <p className="font-mono text-[10.5px] text-zinc-200"
                        title={`in ${num(cost.in_tok)} · out ${num(cost.out_tok)} · ${cost.calls ?? 0} billable call(s)`}>
                       ${(cost.usd ?? 0).toFixed(4)}
-                      <span className="text-zinc-500"> · {cost.calls ?? 0} calls · {num(cost.cache_reads)} cached · {num(cost.cache_creates)} fresh</span>
+                      <span className="text-zinc-400"> · {cost.calls ?? 0} calls · {num(cost.cache_reads)} cached · {num(cost.cache_creates)} fresh</span>
                     </p>
                   )}
             </div>
@@ -290,12 +326,12 @@ export function RunsPanel({ sid, runs, live }: {
           </Panel>
 
           {/* The view toggle. Timeline is the readable fold; raw is the record. */}
-          <div className="mt-2 flex items-center gap-1 rounded-md border border-glass-border bg-black/40 p-0.5">
+          <div className="mt-1.5 flex items-center gap-1 rounded-sm border border-glass-border bg-black/40 p-0.5">
             {(['timeline', 'raw'] as const).map((v) => (
               <button key={v} type="button" onClick={() => setView(v)}
                       aria-pressed={view === v}
-                      className={'min-w-0 flex-1 rounded px-2 py-1 text-[10px] font-bold uppercase tracking-[0.14em] transition-colors '
-                        + (view === v ? 'bg-white/10 text-zinc-400' : 'text-zinc-500 hover:text-zinc-200')}>
+                      className={'min-w-0 flex-1 rounded-sm px-1.5 py-0.5 font-mono text-[10px] uppercase tracking-[0.12em] transition-colors duration-150 '
+                        + (view === v ? 'border-accent bg-white/5 text-accent font-bold' : 'border-transparent text-zinc-400 hover:text-zinc-200')}>
                 {v === 'timeline' ? 'Timeline' : 'Raw log'}
               </button>
             ))}
@@ -303,15 +339,15 @@ export function RunsPanel({ sid, runs, live }: {
           {framesErr && <p className="mt-1.5 font-mono text-[10.5px] text-warn">{framesErr}</p>}
 
           {view === 'raw' ? (
-            <div className="mt-2 overflow-hidden rounded-[10px] border border-glass-border bg-surface-1">
-              <p className="border-b border-white/5 px-3 py-1 font-mono text-[9.5px] uppercase tracking-[0.12em] text-zinc-600">
+            <div className="mt-2 overflow-hidden rounded-sm border border-glass-border bg-surface-1">
+              <p className="border-b border-white/5 px-3 py-1 font-mono text-[9.5px] uppercase tracking-[0.12em] text-zinc-400">
                 {frames.length} frame{frames.length === 1 ? '' : 's'} · as written to the transcript file
               </p>
               <pre className="max-h-none whitespace-pre-wrap break-all px-3 py-2 font-mono text-[10px] leading-[1.5] text-zinc-400">
                 {frames.map((f, i) => (
                   <span key={i} className="block">
                     <span className="text-zinc-700">{String(i).padStart(4, ' ')}  {(Number(f.at) ? (Number(f.at) - t0).toFixed(1) : '   0.0')}s  </span>
-                    <span className="text-zinc-500">{String(f.t || f.type || '?')}  </span>
+                    <span className="text-zinc-400">{String(f.t || f.type || '?')}  </span>
                     {JSON.stringify(f, null, 0)}
                   </span>
                 ))}
@@ -326,8 +362,8 @@ export function RunsPanel({ sid, runs, live }: {
                 </li>
               )}
               {framesLive && (
-                <li className="flex items-center gap-2 px-2 py-1 text-[10.5px] text-zinc-500">
-                  <Loader2 size={11} className="animate-spin text-info" /> following the live run…
+                <li className="flex items-center gap-2 px-2 py-1 text-[10.5px] text-zinc-400">
+                  <Loader2 size={11} className="animate-spin text-violet-300" /> following the live run…
                 </li>
               )}
             </ol>
@@ -340,40 +376,35 @@ export function RunsPanel({ sid, runs, live }: {
   /* The list. One row per run: the question, the verdict, the cost of it. */
   return (
     <div className="flex min-h-0 flex-1 flex-col">
-      <div className="flex flex-none items-center gap-2 border-b border-glass-border px-3 py-1.5">
+      <div className="flex flex-none items-center gap-1 border-b border-glass-border px-3 py-1">
         <Label>Agent runs</Label>
-        <span className="ml-auto flex items-center gap-2 font-mono text-[10.5px] tabular-nums text-zinc-muted">
-          {live > 0 && <span className="flex items-center gap-1 text-info"><Loader2 size={10} className="animate-spin" />{live} live</span>}
+        <span className="ml-auto flex items-center gap-2 font-mono text-[11px] tabular-nums text-zinc-muted">
+          {live > 0 && <span className="flex items-center gap-1 text-violet-300"><Loader2 size={10} className="animate-spin" />{live} live</span>}
           {runs.length} run{runs.length === 1 ? '' : 's'}
         </span>
       </div>
       <div className="min-h-0 flex-1 overflow-auto px-2 pb-4 pt-2">
         {runs.length === 0 && (
-          <div className="mt-6 flex flex-col items-center gap-2 px-4 text-center">
-            <OctagonX size={22} className="text-zinc-700" aria-hidden />
-            <p className="text-[12px] leading-relaxed text-zinc-muted">
-              No agent runs yet. The first task handed to the agent shows up here —
-              every frame it emits, and what it cost.
-            </p>
-          </div>
+          <Empty icon={<OctagonX size={28} />} title="No agent runs yet"
+                 sub="The first task handed to the agent shows up here — every frame it emits, and what it cost." />
         )}
         {runs.map((r) => {
           const meta = statusMeta(r.status);
           return (
             <button key={r.id} type="button" onClick={() => setSelected(r.id)}
-                    className="group mb-1 block w-full rounded-[10px] border border-glass-border bg-surface-1 px-2.5 py-2 text-left transition-colors hover:border-white/20">
-              <span className="flex items-center gap-2">
+                    className="group mb-1 block w-full rounded-sm border border-glass-border bg-surface-1 px-2.5 py-1.5 text-left transition-colors duration-150 hover:border-white/20">
+              <span className="flex items-center gap-1.5">
                 <span className={'flex-none ' + (r.status === 'finished' ? 'text-ok'
                   : r.status === 'error' ? 'text-danger'
-                  : r.status === 'running' || r.status === 'stopping' ? 'text-info'
+                  : r.status === 'running' || r.status === 'stopping' ? 'text-violet-300'
                   : 'text-warn')}>
                   {meta.glyph()}
                 </span>
-                <span className="min-w-0 flex-1 truncate text-[12px] leading-snug text-zinc-200"
+                <span className="min-w-0 flex-1 truncate font-mono text-[11px] leading-snug text-zinc-200"
                       title={r.question}>{r.question}</span>
-                <ChevronRight size={12} aria-hidden className="flex-none text-zinc-600 transition-transform group-hover:translate-x-0.5" />
+                <ChevronRight size={10} aria-hidden className="flex-none text-zinc-400 transition-transform duration-150 group-hover:translate-x-0.5" />
               </span>
-              <span className="mt-1 flex items-center gap-2 pl-6 font-mono text-[9.5px] tabular-nums text-zinc-600">
+              <span className="mt-1 flex items-center gap-2 pl-6 font-mono text-[10px] tabular-nums text-zinc-400">
                 <span>{ago(r.started)}</span>
                 <span aria-hidden>·</span>
                 <span>{dur(r.started, r.ended)}</span>
@@ -394,7 +425,7 @@ export function RunsPanel({ sid, runs, live }: {
    frame landed, so a timeline reads as a log, not as a chat transcript. */
 function EventRow({ ev }: { ev: Ev }) {
   const at = (
-    <span className="block w-9 flex-none pt-px text-right font-mono text-[9.5px] tabular-nums leading-snug text-zinc-600">
+    <span className="block w-9 flex-none pt-px text-right font-mono text-[9.5px] tabular-nums leading-snug text-zinc-400">
       +{ev.at.toFixed(ev.at >= 100 ? 0 : 1)}s
     </span>
   );
@@ -417,8 +448,8 @@ function EventRow({ ev }: { ev: Ev }) {
     case 'status':
       return (
         <li className="flex items-start gap-2">{at}
-          <span className="min-w-0 text-[11px] italic leading-snug text-zinc-500">
-            {tag('status', 'border-glass-border bg-white/5 text-zinc-500')}
+          <span className="min-w-0 text-[11px] italic leading-snug text-zinc-400">
+            {tag('status', 'border-glass-border bg-white/5 text-zinc-400')}
             {ev.text}
           </span>
         </li>
@@ -427,8 +458,8 @@ function EventRow({ ev }: { ev: Ev }) {
       return (
         <li className="flex items-start gap-2">{at}
           <div className="min-w-0 flex-1">
-            {tag('thought', 'border-glass-border bg-white/5 text-zinc-500')}
-            <p className="whitespace-pre-wrap pt-0.5 text-[11.5px] italic leading-relaxed text-zinc-500">{ev.text}</p>
+            {tag('thought', 'border-glass-border bg-white/5 text-zinc-400')}
+            <p className="whitespace-pre-wrap pt-0.5 text-[11.5px] italic leading-relaxed text-zinc-400">{ev.text}</p>
           </div>
         </li>
       );
@@ -448,8 +479,8 @@ function EventRow({ ev }: { ev: Ev }) {
             <div className="flex items-center gap-2 border-b border-white/5 px-2 py-1">
               {tag('action', 'border-white/15 bg-white/[0.06] text-zinc-300')}
               <span className="min-w-0 flex-1 truncate font-mono text-[10.5px] font-semibold text-zinc-200" title={ev.name}>{ev.name}</span>
-              {ev.id && <span className="flex-none font-mono text-[9px] text-zinc-600" title={ev.id}>{ev.id.slice(0, 8)}</span>}
-              {ev.latency !== undefined && <span className="flex-none font-mono text-[9px] text-zinc-600">{ev.latency.toFixed(2)}s</span>}
+              {ev.id && <span className="flex-none font-mono text-[9px] text-zinc-400" title={ev.id}>{ev.id.slice(0, 8)}</span>}
+              {ev.latency !== undefined && <span className="flex-none font-mono text-[9px] text-zinc-400">{ev.latency.toFixed(2)}s</span>}
               {ev.ok === null
                 ? <Loader2 size={11} className="animate-spin text-zinc-400" />
                 : ev.ok
@@ -461,7 +492,7 @@ function EventRow({ ev }: { ev: Ev }) {
             )}
             {ev.result && (
               <pre className={'max-h-44 overflow-auto whitespace-pre-wrap break-all border-t border-white/5 px-2 py-1 font-mono text-[10px] leading-snug '
-                + (ev.ok === false ? 'text-danger/90' : 'text-zinc-500')}>{ev.result}</pre>
+                + (ev.ok === false ? 'text-danger/90' : 'text-zinc-400')}>{ev.result}</pre>
             )}
           </div>
         </li>
@@ -475,7 +506,7 @@ function EventRow({ ev }: { ev: Ev }) {
               <span className="min-w-0 flex-1 truncate text-[11px] text-zinc-200">waiting for you — {ev.tool}</span>
             </div>
             {ev.summary && <p className="px-2 pb-1 text-[10.5px] text-zinc-400">{ev.summary}</p>}
-            {ev.diff && <pre className="max-h-44 overflow-auto whitespace-pre-wrap border-t border-warn/20 px-2 py-1 font-mono text-[9.5px] leading-snug text-zinc-500">{ev.diff}</pre>}
+            {ev.diff && <pre className="max-h-44 overflow-auto whitespace-pre-wrap border-t border-warn/20 px-2 py-1 font-mono text-[9.5px] leading-snug text-zinc-400">{ev.diff}</pre>}
           </div>
         </li>
       );
@@ -486,10 +517,10 @@ function EventRow({ ev }: { ev: Ev }) {
             <div className="flex items-center gap-2 px-2 py-1">
               {tag('write', 'border-ok/40 bg-ok/15 text-ok')}
               <span className="min-w-0 flex-1 truncate font-mono text-[10.5px] text-zinc-200" title={ev.path}>{ev.path}</span>
-              <span className="flex-none font-mono text-[9px] uppercase text-zinc-500">{ev.auto ? 'auto' : 'gated'}</span>
+              <span className="flex-none font-mono text-[9px] uppercase text-zinc-400">{ev.auto ? 'auto' : 'gated'}</span>
             </div>
             {ev.summary && <p className="px-2 pb-1 text-[10.5px] text-zinc-400">{ev.summary}</p>}
-            {ev.diff && <pre className="max-h-44 overflow-auto whitespace-pre-wrap border-t border-ok/20 px-2 py-1 font-mono text-[9.5px] leading-snug text-zinc-500">{ev.diff}</pre>}
+            {ev.diff && <pre className="max-h-44 overflow-auto whitespace-pre-wrap border-t border-ok/20 px-2 py-1 font-mono text-[9.5px] leading-snug text-zinc-400">{ev.diff}</pre>}
           </div>
         </li>
       );
@@ -517,8 +548,8 @@ function EventRow({ ev }: { ev: Ev }) {
     case 'unknown':
       return (
         <li className="flex items-start gap-2">{at}
-          <span className="min-w-0 flex-1 whitespace-pre-wrap break-all font-mono text-[9.5px] leading-snug text-zinc-600">
-            {tag(String(ev.k || 'frame'), 'border-glass-border bg-white/5 text-zinc-500')}
+          <span className="min-w-0 flex-1 whitespace-pre-wrap break-all font-mono text-[9.5px] leading-snug text-zinc-400">
+            {tag(String(ev.k || 'frame'), 'border-glass-border bg-white/5 text-zinc-400')}
             {JSON.stringify(ev.raw)}
           </span>
         </li>

@@ -15,6 +15,7 @@ import pytest
 import agent_server
 import flow
 import mcp_server as mcp
+import mcp_tools.web as _web
 import skills
 
 
@@ -140,7 +141,7 @@ def test_budget_note_reaches_the_rendered_prompt():
 # ── source-health chain ordering ────────────────────────────────────────────
 def test_health_order_is_stable_for_untried_sources(monkeypatch, tmp_path):
     """A cold start must behave exactly as before: no data, declared order."""
-    monkeypatch.setattr(mcp, "_health_path", lambda: tmp_path / "h.json")
+    monkeypatch.setattr(_web, "_health_path", lambda: tmp_path / "h.json")
     chain = ["gdelt", "hackernews", "guardian"]
     assert mcp._health_order(chain) == chain
     # Equal scores (all 1.0) must not be shuffled.
@@ -148,7 +149,7 @@ def test_health_order_is_stable_for_untried_sources(monkeypatch, tmp_path):
 
 
 def test_a_chronically_failing_source_is_tried_last(monkeypatch, tmp_path):
-    monkeypatch.setattr(mcp, "_health_path", lambda: tmp_path / "h.json")
+    monkeypatch.setattr(_web, "_health_path", lambda: tmp_path / "h.json")
     for _ in range(4):
         mcp._record_source("gdelt", False, 8.0)
     for _ in range(4):
@@ -159,7 +160,7 @@ def test_a_chronically_failing_source_is_tried_last(monkeypatch, tmp_path):
 
 
 def test_latency_breaks_ties_between_equally_reliable_sources(monkeypatch, tmp_path):
-    monkeypatch.setattr(mcp, "_health_path", lambda: tmp_path / "h.json")
+    monkeypatch.setattr(_web, "_health_path", lambda: tmp_path / "h.json")
     for _ in range(3):
         mcp._record_source("fast", True, 0.3)
         mcp._record_source("slow", True, 12.0)
@@ -169,7 +170,7 @@ def test_latency_breaks_ties_between_equally_reliable_sources(monkeypatch, tmp_p
 
 def test_a_recovered_source_climbs_back(monkeypatch, tmp_path):
     """Health must not be a permanent sentence."""
-    monkeypatch.setattr(mcp, "_health_path", lambda: tmp_path / "h.json")
+    monkeypatch.setattr(_web, "_health_path", lambda: tmp_path / "h.json")
     for _ in range(4):
         mcp._record_source("flaky", False, 5.0)
     assert mcp._health_order(["flaky", "steady"])[0] == "steady"
@@ -182,14 +183,14 @@ def test_health_telemetry_never_raises(monkeypatch, tmp_path):
     blocked = tmp_path / "ro"
     blocked.mkdir()
     blocked.chmod(0o500)
-    monkeypatch.setattr(mcp, "_health_path", lambda: blocked / "sub" / "h.json")
+    monkeypatch.setattr(_web, "_health_path", lambda: blocked / "sub" / "h.json")
     mcp._record_source("x", True, 0.1)       # must not raise
     assert mcp.source_health()["observed"] == {} or True
     blocked.chmod(0o700)
 
 
 def test_health_window_is_bounded(monkeypatch, tmp_path):
-    monkeypatch.setattr(mcp, "_health_path", lambda: tmp_path / "h.json")
+    monkeypatch.setattr(_web, "_health_path", lambda: tmp_path / "h.json")
     for i in range(mcp._HEALTH_WINDOW + 30):
         mcp._record_source("busy", True, float(i))
     lat = mcp._health_all()["busy"]["lat"]

@@ -36,8 +36,6 @@ import {
 import { Rail, TopBar, Empty, Pill, SkipLink } from '../components/ui';
 import { useFocusTrap } from '../lib/a11y';
 import { useMainId, useSectionActive } from '../components/KeepAlive';
-import { useNavigate } from 'react-router-dom';
-import { useCodeIdeFlag } from '../lib/studioSession';
 import { parseUnifiedMarks, type DiffMarks } from '../lib/diffMarks';
 import { renderMarkdown } from '../components/markdown';
 import MonacoEditor, {
@@ -897,17 +895,11 @@ function Palette({ mode, files, truncated, onPick, onClose }: {
 export default function Code() {
   const mainId = useMainId();
   const sectionActive = useSectionActive();
-  /* `/code` redirects into the studio when the flag is on — but ONLY while this
-     section is the visible one. KeepAlive leaves this component mounted after
-     you navigate away, so an unconditional redirect effect would yank the user
-     to /studio from whichever page they had actually gone to read. That is the
-     keep-alive footgun, and it is the reason the guard is on the active
-     section rather than on a location string. */
-  const navigate = useNavigate();
-  const { on: studioOn } = useCodeIdeFlag();
-  useEffect(() => {
-    if (sectionActive && studioOn) navigate('/studio', { replace: true });
-  }, [sectionActive, studioOn, navigate]);
+  /* `/code` is its own surface and NEVER redirects into the studio: the two
+     are different products (console-integrated editor here, session workspace
+     there) that happen to edit files. When ui.code_ide is on, /code used to
+     bounce to /studio — removed: each route renders its own page regardless
+     of the flag. (sectionActive is retained for layout decisions below.) */
   const [panes, setPanes] = useState<Pane[]>([]);
   /* The active tab is tracked by PATH, not by index. It was an index, and
      `open()` appended the new pane then set the active index to `active + 1`
@@ -922,7 +914,7 @@ export default function Code() {
      from the top bar, open by default only when there is room for both, and
      never on the stacked layout - below `lg` it used to stack UNDER the editor
      and, once toggled on, leave Monaco five pixels tall. */
-  const [agentOn, setAgentOn] = useState(() => readUi().agentOn ?? window.innerWidth >= 1280);
+  const [agentOn, setAgentOn] = useState(() => readUi().agentOn ?? window.innerWidth >= 1024);
   /* Drag-resizable, remembered across reloads. Stored as a raw number: the
      clamp is applied on read so a window that shrank since last time cannot
      restore a width that eats the editor. */
@@ -1023,21 +1015,13 @@ export default function Code() {
      gate too — the user has opted into the agent running the project's checks
      on its own, which is the only way a build-fix loop stops stalling on a
      prompt every few seconds. Read-only hides every write/exec tool. */
-  /* Two surfaces in one section. `ide` is the files-first editor, exactly as
-     it has always been; `agent` is the thread-first surface where the
-     transcript owns the window and the agent's changes sit in a rail. Neither
-     is a mode of the other — the IDE keeps its explorer, tabs and status bar
-     untouched, because debugging a file and directing an agent are different
-     jobs and neither should have to borrow the other's chrome. */
-  const [surface, setSurface] = useState<'ide' | 'agent'>(() => {
-    try {
-      return localStorage.getItem('aria.code.surface') === 'agent' ? 'agent' : 'ide';
-    } catch { return 'ide'; }
-  });
-  useEffect(() => {
-    try { localStorage.setItem('aria.code.surface', surface); }
-    catch { /* private mode: the choice just does not persist */ }
-  }, [surface]);
+  /* One unified surface: explorer | editor | agent, side by side (the way
+     the reference layout works). There used to be an IDE/Agent switch that
+     swapped the whole window between editor and transcript — directing an
+     agent while looking at the file it edits is the actual job, so both are
+     simply always present and the agent pane collapses on its own toggle.
+     The old persisted surface choice is ignored (a stale 'agent' value must
+     not strand anyone on a transcript-only window). */
   /* The rail shows the diff, not just the marks, so keep the server's own
      change records rather than re-deriving them from the editor decorations. */
   const [agentChanges, setAgentChanges] = useState<CodeAgentChange[]>([]);
@@ -2037,9 +2021,8 @@ const runProjectChecks = useCallback(async () => {
   }, []);
 
   /* One switch for both the splitter and the pane. Zen hides the agent with
-     the rest of the chrome - the mode exists to give the file the screen.
-     The agent surface always shows it, and takes the width the editor had. */
-  const agentOpen = (agentOn && !zen) || surface === 'agent';
+     the rest of the chrome — the mode exists to give the file the screen. */
+  const agentOpen = agentOn && !zen;
 
   return (
     /* `.ide` scopes the editor palette (index.css): graphite chrome, a denser
@@ -2057,28 +2040,8 @@ const runProjectChecks = useCallback(async () => {
                 its state is the one thing here that changes the layout; on
                 the stacked layout it opens the panel over the editor rather
                 than under it. */}
-            {/* Which job this window is for. Two labels, not a menu: the
-                choice changes the whole layout, so it has to be visible and
-                one click wide. */}
-            <div role="group" aria-label="Code surface"
-                 className="flex flex-none items-center overflow-hidden rounded border border-white/10">
-              {(['ide', 'agent'] as const).map((s) => (
-                <button key={s} type="button" aria-pressed={surface === s}
-                        onClick={() => setSurface(s)}
-                        title={s === 'ide'
-                          ? 'The editor: explorer, tabs, terminal, status bar'
-                          : 'The agent: the thread owns the window, changes sit in a rail'}
-                        className={`px-1.5 py-0.5 text-[11px] transition-colors ${
-                          surface === s
-                            ? 'bg-white/[0.09] text-zinc-100'
-                            : 'text-zinc-500 hover:text-zinc-300'}`}>
-                  {s === 'ide' ? 'IDE' : 'Agent'}
-                </button>
-              ))}
-            </div>
             <button type="button" onClick={() => setAgentOn((v) => !v)}
               aria-pressed={agentOn}
-              hidden={surface === 'agent'}
               title={agentOn ? 'Hide the agent panel' : 'Show the agent panel'}
               className={`flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] transition-colors ${
                 agentOn
@@ -2101,7 +2064,7 @@ const runProjectChecks = useCallback(async () => {
             document sideways. */}
         <div className="relative flex min-h-0 flex-1 flex-col lg:flex-row">
           {/* Explorer */}
-          {!zen && explorerOn && surface === 'ide' && (
+          {!zen && explorerOn && (
             <aside aria-label="Explorer"
               className="flex max-h-[34vh] w-full flex-none flex-col border-b border-glass-border bg-surface-0 lg:max-h-none lg:w-[232px] lg:border-b-0 lg:border-r xl:w-[260px]">
               <Explorer
@@ -2114,9 +2077,7 @@ const runProjectChecks = useCallback(async () => {
             </aside>
           )}
 
-          <div className={surface === 'agent'
-            ? 'hidden'
-            : 'flex min-h-0 min-w-0 flex-1 flex-col'}>
+          <div className="flex min-h-0 min-w-0 flex-1 flex-col">
             {/* Tabs */}
             {!zen && (
               <div role="tablist" aria-label="Open editors"
@@ -2590,9 +2551,7 @@ const runProjectChecks = useCallback(async () => {
               <span className="absolute inset-y-0 left-1/2 w-px -translate-x-1/2 bg-glass-border transition-colors group-hover:bg-accent/50" />
             </div>
           )}
-          <div className={surface === 'agent'
-            ? 'flex min-h-0 min-w-0 flex-1 flex-col bg-surface-0'
-            : agentOpen
+          <div className={agentOpen
               ? 'absolute inset-0 z-30 flex w-full min-h-0 min-w-0 flex-none bg-surface-0 lg:static lg:z-auto lg:w-[var(--agent-w)]'
               : 'hidden'}
             style={{ '--agent-w': `${agentW}px` } as CSSProperties}>
@@ -2607,7 +2566,7 @@ const runProjectChecks = useCallback(async () => {
               onModelChange={setAiModel}
               approvalMode={approvalMode}
               onApprovalModeChange={setApprovalMode}
-              tabs={surface === 'agent'}
+              tabs={false}
               onAsk={async (q, hist, onStep, onMeta, signal, onText, extra,
                             onReset) => {
                 let answer = '';
@@ -2786,34 +2745,31 @@ const runProjectChecks = useCallback(async () => {
               onGit={(t) => loadGit(t)}
               onClose={() => setAgentOn(false)}
             />
+            {/* Unreviewed agent changes live under the chat in the same
+                column — per-hunk keep/undo without leaving the layout. */}
+            {agentChanges.length > 0 && (
+              <div className="max-h-[38%] flex-none overflow-y-auto border-t border-white/10 [&>aside]:w-full [&>aside]:border-l-0">
+                <ChangesRail
+                  changes={agentChanges}
+                  busy={reviewBusy ? (agentChanges[0]?.path ?? null) : null}
+                  onKeep={(p) => void keepChange(p)}
+                  onRevert={(p) => void revertChange(p)}
+                  onResolved={(p) => {
+                    setAgentChanges((cs) => cs.filter((c) => c.path !== p));
+                    setAgentMarks((m) => {
+                      if (!(p in m)) return m;
+                      const next = { ...m };
+                      delete next[p];
+                      return next;
+                    });
+                  }}
+                  onChanged={reloadChanges}
+                  onOpen={(p) => void open(p)}
+                />
+              </div>
+            )}
           </div>
           </div>
-
-          {/* The agent surface's right column. On the IDE surface the same
-              information lives in the editor's status strip, where it belongs
-              because you are looking at the file; here the transcript owns the
-              window, so the changes need their own place — with a per-hunk
-              undo, because one wrong edit in a four-file turn should not cost
-              the user the other three. */}
-          {surface === 'agent' && (
-            <ChangesRail
-              changes={agentChanges}
-              busy={reviewBusy ? (agentChanges[0]?.path ?? null) : null}
-              onKeep={(p) => void keepChange(p)}
-              onRevert={(p) => void revertChange(p)}
-              onResolved={(p) => {
-                setAgentChanges((cs) => cs.filter((c) => c.path !== p));
-                setAgentMarks((m) => {
-                  if (!(p in m)) return m;
-                  const next = { ...m };
-                  delete next[p];
-                  return next;
-                });
-              }}
-              onChanged={reloadChanges}
-              onOpen={(p) => { setSurface('ide'); void open(p); }}
-            />
-          )}
         </div>
 
         {/* Stale-source notice */}
@@ -2837,7 +2793,7 @@ const runProjectChecks = useCallback(async () => {
             about every file here; printing them cost attention every second
             and told the user nothing they could act on. The problems count
             lives on the Problems tab directly above, so it is not repeated. */}
-        <div className={`ide-status flex flex-none items-center gap-x-3 overflow-hidden whitespace-nowrap border-t border-glass-border bg-surface-0 px-3 py-0.5 text-[10.5px] text-zinc-muted${surface === 'agent' ? ' hidden' : ''}`}>
+        <div className="ide-status flex flex-none items-center gap-x-3 overflow-hidden whitespace-nowrap border-t border-glass-border bg-surface-0 px-3 py-0.5 text-[10.5px] text-zinc-muted">
           <span className="hidden flex-none items-center gap-1 text-zinc-500 xl:flex"
                 title="The coding agent writes straight to the workspace; every change is marked in the editor and can be kept or reverted per file afterwards.">
             <ShieldQuestion size={10} /> agent writes

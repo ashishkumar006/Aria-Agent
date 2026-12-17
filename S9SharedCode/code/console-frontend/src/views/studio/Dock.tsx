@@ -1,8 +1,9 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { ChevronDown, ChevronUp, X } from 'lucide-react';
+import { ChevronDown, ChevronUp, Plus, X } from 'lucide-react';
 import { api, type CodeCheck, type CodeChecks, type CodeProblem, type StudioRoot, type StudioRun } from '../../api';
 import TerminalDock from '../../components/TerminalDock';
 import { checksSummary, checksToRows, type ProblemRow } from './Composer';
+import { Badge, Btn, IconBtn, StudioLoader, Tab } from './ui';
 
 /** The studio dock: Terminal · Problems · Output · Checks.
  *
@@ -236,8 +237,8 @@ export function Dock({ sid, roots, tab, setTab, open, setOpen, buffers,
   return (
     <section aria-label="Dock"
              className={'flex flex-col bg-void '
-               + (side ? 'h-full w-full border-l border-glass-border'
-                       : 'flex-none border-t border-glass-border')}>
+               + (side ? 'h-full w-full border-l border-white/10'
+                       : 'flex-none border-t border-white/10')}>
       {open && (
         <div role="separator" aria-orientation="horizontal" tabIndex={0}
              aria-label="Dock height"
@@ -247,75 +248,59 @@ export function Dock({ sid, roots, tab, setTab, open, setOpen, buffers,
                if (e.key === 'ArrowUp') { e.preventDefault(); setHeight(bound(height + 24)); }
                if (e.key === 'ArrowDown') { e.preventDefault(); setHeight(bound(height - 24)); }
              }}
-             className="h-[4px] flex-none cursor-row-resize bg-white/10 hover:bg-zinc-100" />
+             className="h-[1.5px] flex-none cursor-row-resize bg-white/5 hover:bg-violet-400 transition-colors duration-150" />
       )}
-      <div className="hidden">
+      <div className="flex flex-none items-center gap-1 border-t border-white/10 px-2 py-1">
         {tabs.map((t) => (
-          <button key={t.id} type="button"
-                  onClick={() => { setTab(t.id); setOpen(true); }}
-                  aria-selected={tab === t.id}
-                  /* NOT uppercase. The all-caps-with-tracking treatment is this
-                     console's idiom for a SECTION LABEL (Explorer, GitPanel,
-                     the drawer headers); applied to four clickable tabs it
-                     shouts where the controls beside it — "+ shell", "+ demo"
-                     — whisper, and the strip reads as a heading rather than a
-                     switcher. Same size as the buttons on its right now. */
-                  className={'flex h-6 items-center gap-1 rounded-md border px-2 text-[12px] '
-                    + (tab === t.id
-                      ? 'border-glass-border bg-white/10 text-zinc-50'
-                      : 'border-transparent text-zinc-muted hover:bg-white/5 hover:text-zinc-200')}>
+          <Tab key={t.id} active={tab === t.id} onClick={() => { setTab(t.id); setOpen(true); }}
+               title={t.label}>
             {t.label}
             {!!t.count && (
-              <span className="rounded-full bg-white/10 px-1.5 text-[11px] tabular-nums text-zinc-300">
-                {t.count}
-              </span>
+              <Badge tone="muted">{t.count}</Badge>
             )}
-          </button>
+          </Tab>
         ))}
         <span className="min-w-0 flex-1" />
         {tab === 'terminal' && (
           <>
-            <button type="button" onClick={() => addShell(roots[0]?.path || '',
-                                                         roots[0]?.name || 'default')}
-                    title="New shell in the first folder"
-                    className="rounded-md border border-glass-border px-1.5 py-0.5 text-[11px] text-zinc-300 hover:bg-white/5">
-              + shell
-            </button>
+            <Btn variant="ghost" size="sm" className="whitespace-nowrap"
+                 onClick={() => addShell(roots[0]?.path || '',
+                                          roots[0]?.name || 'default')}
+                 title="New shell in the first folder">
+              <Plus size={11} aria-hidden />{' + shell'}
+            </Btn>
             {roots.length > 1 && roots.map((r) => (
-              <button key={r.path} type="button" onClick={() => addShell(r.path, r.name)}
-                      title={`New shell in ${r.path}`}
-                      className="rounded-md border border-glass-border px-1.5 py-0.5 text-[11px] text-zinc-300 hover:bg-white/5">
-                + {r.name}
-              </button>
+              <Btn key={r.path} variant="ghost" size="sm" className="whitespace-nowrap" onClick={() => addShell(r.path, r.name)}
+                   title={`New shell in ${r.path}`}>
+                <Plus size={11} aria-hidden />{' + '}{r.name}
+              </Btn>
             ))}
           </>
         )}
         {tab === 'checks' && (
-          <button type="button" onClick={() => void runChecks()} disabled={checksBusy}
-                  className="rounded-md border border-glass-border px-1.5 py-0.5 text-[11px] text-zinc-300 hover:bg-white/5 disabled:opacity-50">
-            {checksBusy ? 'running…' : 'run checks'}
-          </button>
+          <Btn variant="ghost" size="sm" onClick={() => void runChecks()} disabled={checksBusy}>
+            {checksBusy ? <StudioLoader size={10} /> : ''} {checksBusy ? 'running…' : 'run checks'}
+          </Btn>
         )}
-        <button type="button" onClick={() => setOpen(!open)}
-                aria-label={open ? 'Collapse the dock' : 'Expand the dock'}
-                className="flex items-center justify-center rounded-md border border-glass-border px-1.5 py-0.5 text-zinc-300 hover:bg-white/5">
-          {open ? <ChevronDown size={12} /> : <ChevronUp size={12} />}
-        </button>
+        <IconBtn icon={open ? <ChevronDown size={10} /> : <ChevronUp size={10} />}
+                 onClick={() => setOpen(!open)}
+                 ariaLabel={open ? 'Collapse the dock' : 'Expand the dock'}
+                 size="sm" />
       </div>
 
       {tab === 'terminal' && shells.length > 1 && (
-        <div className="flex flex-none items-center gap-1 border-t border-glass-border px-2 py-1">
+        <div className="flex flex-none items-center gap-1 border-t border-white/10 px-2 py-1">
           {shells.map((s, i) => (
             <span key={s.id}
-                  className={'flex items-center gap-1 rounded border px-1.5 py-0.5 text-[11px] '
+                  className={'flex items-center gap-1 rounded-sm border px-1.5 py-0.5 font-mono text-[10px] '
                     + (i === activeShell
-                      ? 'border-white/30 bg-white/[0.06] text-zinc-100'
-                      : 'border-glass-border text-zinc-muted')}>
+                      ? 'border-violet-400 bg-violet-400/10 text-violet-300'
+                      : 'border-white/10 text-zinc-400 hover:bg-white/5')}>
               <button type="button" onClick={() => setActiveShell(i)}
                       title={s.cwd || 'the server default folder'}>{s.label}</button>
               <button type="button" aria-label={`Close ${s.label}`}
                       onClick={() => setShells((all) => all.filter((x) => x.id !== s.id))}
-                      className="text-zinc-muted hover:text-danger"><X size={11} /></button>
+                      className="text-zinc-400 hover:text-red-400 hover:bg-white/5"><X size={10} /></button>
             </span>
           ))}
         </div>
@@ -329,7 +314,8 @@ export function Dock({ sid, roots, tab, setTab, open, setOpen, buffers,
                 /* Hidden rather than unmounted: a terminal's scrollback is the
                    reason it exists, and switching shells must not lose it. */
                 <div key={s.id} className={i === activeShell ? 'h-full' : 'hidden h-full'}>
-                  <TerminalDock bare open nonce={0} cwd={s.cwd} sid={sid} />
+                  <TerminalDock bare open nonce={0} cwd={s.cwd} sid={sid}
+                                fontFamily={'"Inter Variable", "Inter", ui-sans-serif, system-ui, sans-serif'} />
                 </div>
               ))
             ) : (
@@ -350,7 +336,7 @@ export function Dock({ sid, roots, tab, setTab, open, setOpen, buffers,
                     <li key={`${p.path}-${p.line}-${i}`}
                         className="flex min-w-0 items-baseline gap-2 text-[12px]">
                       <span className={p.severity === 'error'
-                        ? 'flex-none text-danger' : 'flex-none text-warn'}>
+                        ? 'flex-none text-red-400' : 'flex-none text-amber-300'}>
                         {p.severity === 'error' ? 'x' : '!'}
                       </span>
                       <button type="button"
@@ -377,7 +363,7 @@ export function Dock({ sid, roots, tab, setTab, open, setOpen, buffers,
                   <select aria-label="Which run's output"
                           value={output.run}
                           onChange={(e) => void loadOutput(e.target.value)}
-                          className="rounded-md border border-glass-border bg-surface-1 px-1.5 py-0.5 text-[12px] text-zinc-200">
+                          className="rounded-md border border-white/10 bg-black/40 px-1.5 py-0.5 text-[12px] text-zinc-200">
                     {runs.map((r) => (
                       <option key={r.id} value={r.id}>
                         {r.id} · {(r.question || '').slice(0, 40)}
@@ -396,7 +382,7 @@ export function Dock({ sid, roots, tab, setTab, open, setOpen, buffers,
                   {output.rows.map((r, i) => (
                     <li key={i} className="min-w-0">
                       <p className="flex items-baseline gap-2 text-[12px]">
-                        <span className={r.ok ? 'text-ok' : 'text-danger'}>
+                        <span className={r.ok ? 'text-emerald-300' : 'text-red-400'}>
                           {r.ok ? '✓' : 'x'}
                         </span>
                         <span className="min-w-0 flex-1 truncate font-mono text-zinc-200"
@@ -407,7 +393,7 @@ export function Dock({ sid, roots, tab, setTab, open, setOpen, buffers,
                         </span>
                       </p>
                       {r.text && (
-                        <pre className="mt-0.5 max-h-[140px] overflow-auto rounded-md border border-glass-border bg-surface-1 px-2 py-1 font-mono text-[12px] leading-snug text-zinc-300">
+                        <pre className="mt-0.5 max-h-[140px] overflow-auto rounded-md border border-white/10 bg-black/40 px-2 py-1 font-mono text-[12px] leading-snug text-zinc-300">
                           {r.text}
                         </pre>
                       )}
@@ -420,7 +406,7 @@ export function Dock({ sid, roots, tab, setTab, open, setOpen, buffers,
 
           {tab === 'checks' && (
             <div className="px-3 py-2">
-              {checksErr && <p className="mb-1 text-[12px] text-danger">{checksErr}</p>}
+              {checksErr && <p className="mb-1 text-[12px] text-red-400">{checksErr}</p>}
               {!checks && !checksErr && !checksBusy && (
                 <p className="text-[12px] text-zinc-300">
                   run checks to execute this project's own lint, typecheck and
@@ -431,7 +417,7 @@ export function Dock({ sid, roots, tab, setTab, open, setOpen, buffers,
               {checks && (
                 <>
                   <p className={'mb-1 text-[12px] '
-                    + (checks.ok ? 'text-ok' : 'text-warn')}>
+                    + (checks.ok ? 'text-emerald-300' : 'text-amber-300')}>
                     {checksSummary(checks)}
                   </p>
                   <ul className="space-y-2">
@@ -439,7 +425,7 @@ export function Dock({ sid, roots, tab, setTab, open, setOpen, buffers,
                       <li key={one.tool}>
                         <p className="text-[12px]">
                           <span className={one.available === false ? 'text-zinc-muted'
-                            : one.ok ? 'text-ok' : 'text-danger'}>
+                            : one.ok ? 'text-emerald-300' : 'text-red-400'}>
                             {one.available === false ? '—' : one.ok ? '✓' : 'x'}
                           </span>
                           <span className="ml-1.5 font-mono text-zinc-200">{one.tool}</span>
@@ -449,7 +435,7 @@ export function Dock({ sid, roots, tab, setTab, open, setOpen, buffers,
                             </span>
                           )}
                         </p>
-                        <pre className="mt-0.5 max-h-[160px] overflow-auto rounded-md border border-glass-border bg-surface-1 px-2 py-1 font-mono text-[12px] leading-snug text-zinc-300">
+                        <pre className="mt-0.5 max-h-[160px] overflow-auto rounded-md border border-white/10 bg-black/40 px-2 py-1 font-mono text-[12px] leading-snug text-zinc-300">
                           {String(one.error || (one.ok ? one.stdout : one.stderr) || '').slice(0, 4000)
                            || '(no output)'}
                         </pre>

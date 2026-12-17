@@ -96,6 +96,17 @@ def test_plan_recovery_planner_failure_never_replans() -> None:
     assert d.reason == "upstream_failure"
 
 
+def test_sandbox_exit_is_upstream_failure_even_if_stderr_mentions_timeout() -> None:
+    # The sandbox error carries the code's last stderr line, which may itself
+    # say "timeout"/"connection". That must not reroute a fixable code error
+    # to the transient skip — the recovery coder never gets to fix it then.
+    d = plan_recovery(failed_skill="sandbox_executor",
+                      error_text="sandbox exited 1: TimeoutError: connection timed out",
+                      failed_node_id="n:4")
+    assert d.action == "replan"
+    assert d.reason == "upstream_failure"
+
+
 def test_plan_recovery_upstream_failure_replans() -> None:
     d = plan_recovery(failed_skill="researcher",
                       error_text="Tavily returned no results",

@@ -507,6 +507,15 @@ class OpenAICompatProvider(BaseProvider):
             if r.status_code == 200:
                 return r
             txt = r.text
+        # A model that declared neither effort shape rejects the object
+        # form the same way: strip it and retry once before degrading
+        # response_format (order matters — reasoning is the likelier culprit).
+        if "reasoning" in body and "reasoning" in txt:
+            body.pop("reasoning", None)
+            r = await client.post(f"{self.base_url}/chat/completions", headers=self._headers(), json=body)
+            if r.status_code == 200:
+                return r
+            txt = r.text
         if (body.get("response_format") or {}).get("type") == "json_schema":
             body["response_format"] = {"type": "json_object"}
             r = await client.post(f"{self.base_url}/chat/completions", headers=self._headers(), json=body)
@@ -734,7 +743,23 @@ class KiloProvider(OpenAICompatProvider):
     def _apply_reasoning(self, body, reasoning, model):
         if not reasoning or reasoning == "off":
             return False
-        body["reasoning_effort"] = reasoning
+        # Upstream declares per model WHICH effort parameter it accepts:
+        # most take the scalar `reasoning_effort`, but a large minority
+        # (gpt-5-codex, kilo-auto/*, beam…) declare only the `reasoning`
+        # object — for those the scalar was stripped by the fallback retry
+        # and the caller's chosen effort silently did nothing. Send the
+        # object there; unknown models keep the scalar (the historical
+        # behaviour, and the fallback still strips it if rejected).
+        via = ""
+        try:
+            import kilo_models as _km
+            via = _km.reasoning_via(model)
+        except Exception:
+            via = ""
+        if via == "object":
+            body["reasoning"] = {"effort": reasoning}
+        else:
+            body["reasoning_effort"] = reasoning
         return True
 
 
@@ -1296,8 +1321,13 @@ def _gemini_thinking_config(model: str,
         return {"thinkingBudget": 0} if knob == "budget" else {"thinkingLevel": "minimal"}
     if reasoning:
         if knob == "level":
-            return {"thinkingLevel": reasoning}
-        return {"thinkingBudget": _GEMINI_BUDGETS[reasoning]}
+            # Google's enum is minimal/low/medium/high; models routed here
+            # via Kilo may offer xhigh/max, which clamp to high (and an
+            # explicit "none" floors at minimal, like "off" above).
+            lv = reasoning if reasoning in ("minimal", "low", "medium", "high") \
+                else "minimal" if reasoning in ("none", "off") else "high"
+            return {"thinkingLevel": lv}
+        return {"thinkingBudget": _GEMINI_BUDGETS.get(reasoning, 8192)}
     return None
 
 
@@ -1328,7 +1358,8 @@ def _gemini_thinking_knob(model: str) -> Optional[str]:
     return None
 
 
-_GEMINI_BUDGETS = {"low": 2048, "medium": 8192, "high": 24576}
+_GEMINI_BUDGETS = {"none": 0, "minimal": 512, "low": 2048, "medium": 8192,
+                 "high": 24576, "xhigh": 24576, "max": 24576}
 
 
 def _gemini_inline_refs(schema: dict) -> dict:

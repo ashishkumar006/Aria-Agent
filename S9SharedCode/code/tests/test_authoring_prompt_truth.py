@@ -112,7 +112,7 @@ def test_planner_skill_table_covers_every_skill_the_registry_can_run():
 
 
 # ── the workers: name what you are given ────────────────────────────────────
-@pytest.mark.parametrize("persona", ["researcher", "author", "deck",
+@pytest.mark.parametrize("persona", ["researcher", "author",
                                      "retriever", "distiller", "critic",
                                      "formatter", "summariser"])
 def test_a_prompt_may_only_name_tools_that_persona_has(persona):

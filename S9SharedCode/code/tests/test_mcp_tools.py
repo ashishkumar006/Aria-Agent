@@ -17,6 +17,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
 import mcp_server as mcp
+import mcp_tools.assistant as _assistant
 
 SANDBOX = ROOT / "sandbox"
 SANDBOX.mkdir(exist_ok=True)
@@ -149,7 +150,7 @@ class TestNetworkTools:
     # no secrets in the test env).
     def test_github_query_fails_soft_without_token(self, monkeypatch):
         monkeypatch.setattr(
-            mcp, "_gw_integration",
+            _assistant, "_gw_integration",
             lambda *a, **k: {"ok": False, "error": "GITHUB_TOKEN not set"})
         r = mcp.github_query("list_repos")
         assert isinstance(r, dict)
@@ -157,7 +158,7 @@ class TestNetworkTools:
 
     def test_slack_message_fails_soft_without_token(self, monkeypatch):
         monkeypatch.setattr(
-            mcp, "_gw_channel",
+            _assistant, "_gw_channel",
             lambda *a, **k: {"ok": False, "error": "SLACK_BOT_TOKEN not set"})
         r = mcp.slack_message("general", "hi")
         assert isinstance(r, dict)
@@ -165,7 +166,7 @@ class TestNetworkTools:
 
     def test_notion_query_fails_soft_without_token(self, monkeypatch):
         monkeypatch.setattr(
-            mcp, "_gw_integration",
+            _assistant, "_gw_integration",
             lambda *a, **k: {"ok": False, "error": "NOTION_TOKEN not set"})
         r = mcp.notion_query("list_databases")
         assert isinstance(r, dict)
@@ -173,7 +174,7 @@ class TestNetworkTools:
 
     def test_send_email_fails_soft_without_oauth(self, monkeypatch):
         monkeypatch.setattr(
-            mcp, "_gw_integration",
+            _assistant, "_gw_integration",
             lambda *a, **k: {"ok": False, "error": "GMAIL_TOKEN not set"})
         r = mcp.send_email("a@b.com", "subj", "body")
         assert isinstance(r, dict)
@@ -182,7 +183,7 @@ class TestNetworkTools:
 
     def test_send_telegram_fails_soft_without_token(self, monkeypatch):
         monkeypatch.setattr(
-            mcp, "_gw_channel",
+            _assistant, "_gw_channel",
             lambda *a, **k: {"ok": False, "error": "TELEGRAM_BOT_TOKEN not set"})
         # Signature is (chat_id, message).
         r = mcp.send_telegram("12345", "hello")

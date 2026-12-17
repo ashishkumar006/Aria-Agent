@@ -134,6 +134,11 @@ class NodeSpec(BaseModel):
     question: str = ""
     depth: str = ""
     label: str = ""
+    # The planner's stated reason for this node existing in the plan. Declared
+    # (and folded into metadata like goal/depth/label) so it survives into the
+    # graph, run replay and recovery context instead of being dropped with
+    # the other undeclared fields.
+    why: str = ""
 
     def merged(self) -> dict:
         """`metadata`, with the declared top-level fields folded in.
@@ -142,7 +147,7 @@ class NodeSpec(BaseModel):
         keeps working unchanged."""
         out = dict(self.metadata or {})
         for key, val in (("goal", self.goal), ("depth", self.depth),
-                         ("label", self.label)):
+                         ("label", self.label), ("why", self.why)):
             if val and not out.get(key):
                 out[key] = val
         q = self.question or self.goal

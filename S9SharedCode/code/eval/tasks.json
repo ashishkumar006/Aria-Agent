@@ -1,0 +1,38 @@
+[
+  {
+    "id": "research-report",
+    "query": "Research the state of RAG in 2026 across retrieval, chunking and evaluation, and write a 5-page PDF report.",
+    "skills": ["planner", "researcher", "author", "formatter"],
+    "artifact": true
+  },
+  {
+    "id": "deck",
+    "query": "Make a 10-slide PPTX deck explaining distributed consensus (Paxos, Raft, Zab).",
+    "skills": ["planner", "deck", "formatter"],
+    "artifact": true
+  },
+  {
+    "id": "code-run",
+    "query": "Write a Python script that prints the mean of each numeric column of a CSV, run it in the sandbox on a sample CSV, and show the output.",
+    "skills": ["planner", "coder", "sandbox_executor", "formatter"],
+    "artifact": false
+  },
+  {
+    "id": "calendar-read",
+    "query": "Check my Google Calendar for today and tell me what I have.",
+    "skills": ["planner", "action", "formatter"],
+    "artifact": false
+  },
+  {
+    "id": "docs-grounded",
+    "query": "Search my documents for 'vector database' and write a short brief citing which document each claim came from.",
+    "skills": ["planner", "retriever", "formatter"],
+    "artifact": false
+  },
+  {
+    "id": "multi-channel",
+    "query": "Check my calendar, read my unread Gmail, and summarize what needs doing today.",
+    "skills": ["planner", "action", "formatter"],
+    "artifact": false
+  }
+]

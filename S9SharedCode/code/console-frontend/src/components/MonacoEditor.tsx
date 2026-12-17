@@ -151,6 +151,9 @@ export interface CodeEditorProps {
   lang: string;
   path: string;
   wrap?: boolean;
+  /** Editor typeface override (the studio passes the Aria sans stack so the
+   *  whole surface is one font; everywhere else keeps the mono stack). */
+  fontFamily?: string;
   /** Server-side problems, 1-based. Rendered as inline markers. */
   problems?: CodeProblem[];
   /** Lines the agent changed, so they read the way they do in Cursor:
@@ -206,21 +209,21 @@ const ARIA_THEME = {
     'editorLineNumber.foreground': '#808080',
     'editorLineNumber.activeForeground': '#fafafa',
     'editorCursor.foreground': '#a78bfa',
-    'editor.selectionBackground': '#8b7cf644',
-    'editor.selectionHighlightBackground': '#8b7cf622',
-    'editor.wordHighlightBackground': '#8b7cf622',
-    'editor.findMatchBackground': '#8b7cf655',
-    'editor.findMatchHighlightBackground': '#8b7cf633',
+    'editor.selectionBackground': '#6D4AFF44',
+    'editor.selectionHighlightBackground': '#6D4AFF22',
+    'editor.wordHighlightBackground': '#6D4AFF22',
+    'editor.findMatchBackground': '#6D4AFF55',
+    'editor.findMatchHighlightBackground': '#6D4AFF33',
     'editor.inactiveSelectionBackground': '#ffffff14',
     'editor.lineHighlightBackground': '#ffffff08',
     'editor.lineHighlightBorder': '#00000000',
     'editorGutter.background': '#0e0e12',
-    'editorWidget.background': '#171c28',
+    'editorWidget.background': '#171717',
     'editorWidget.foreground': '#fafafa',
     'editorWidget.border': '#ffffff1a',
-    'editorSuggestWidget.background': '#171c28',
-    'editorSuggestWidget.selectedBackground': '#1e2435',
-    'editorHoverWidget.background': '#171c28',
+    'editorSuggestWidget.background': '#171717',
+    'editorSuggestWidget.selectedBackground': '#262626',
+    'editorHoverWidget.background': '#171717',
     'editorStickyScroll.background': '#0e0e12',
     'editorStickyScrollHover.background': '#171c28',
     'scrollbarSlider.background': '#ffffff14',
@@ -232,8 +235,8 @@ const ARIA_THEME = {
     'editorIndentGuide.background1': '#ffffff14',
     'editorIndentGuide.activeBackground': '#ffffff33',
     'editorIndentGuide.activeBackground1': '#ffffff33',
-    'editorBracketMatch.background': '#3b5cf626',
-    'editorBracketMatch.border': '#a2bcff',
+    'editorBracketMatch.background': '#6D4AFF26',
+    'editorBracketMatch.border': '#a78bfa',
     /* Diff palette (OpenCode's diff tokens): green-400 additions, red-500
        removals, with a stronger gutter bar. */
     'diffEditor.insertedTextBackground': '#96e3a626',
@@ -254,7 +257,7 @@ monaco.editor.defineTheme('aria-dark', ARIA_THEME);
 
 export default function MonacoEditor({
   body, lang, path, wrap = false, problems = [], marks = null, ariaLabel,
-  onChange, onCursor, onHandle, onFoldChange, dense = false,
+  onChange, onCursor, onHandle, onFoldChange, dense = false, fontFamily,
 }: CodeEditorProps) {
   const host = useRef<HTMLDivElement | null>(null);
   const edRef = useRef<monaco.editor.IStandaloneCodeEditor | null>(null);
@@ -356,7 +359,7 @@ export default function MonacoEditor({
       glyphMargin: false,
       lineDecorationsWidth: 6,
       padding: { top: 8, bottom: 40 },
-      fontFamily: '"JetBrains Mono", "Fira Code", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace',
+      fontFamily: fontFamily ?? '"JetBrains Mono", "Fira Code", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace',
       fontSize: dense ? 13.5 : 16,
       lineHeight: dense ? 21 : 26,
       tabSize: 4,

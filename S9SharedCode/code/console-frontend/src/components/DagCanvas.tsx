@@ -11,6 +11,7 @@ import {
   type NodeChange,
   type ReactFlowInstance,
 } from '@xyflow/react';
+import Elk from 'elkjs/lib/elk.bundled.js';
 import AgentNode, { type AgentNodeType } from './AgentNode';
 import { classifyStatus } from './markdown';
 import type { GraphPayload } from '../api';
@@ -22,14 +23,12 @@ import '@xyflow/react/dist/style.css';
 
 const nodeTypes = { agent: AgentNode };
 
-const NW = 200;
-const GX = 90;
-const ROW_H = 110;
-const WRAP_GAP = 40;
-/** Max nodes stacked in one column before wrapping into a sub-column, so a
- *  wide fan-out stays a balanced grid instead of a super-tall sliver that
- *  fitView has to shrink to a dot. */
-const MAX_ROWS = 8;
+/** Node box fed to ELK: the AgentNode card is 200px wide and ~52px tall
+ *  (icon row + two text lines + padding); ELK only needs the footprint. */
+const NODE_W = 200;
+const NODE_H = 58;
+
+const elk = new Elk();
 
 /** Shared keyword classifier, adapted to the node visuals. Skipped and
     cancelled nodes get their own amber visual: lumping them into `idle`
@@ -44,96 +43,73 @@ function statusOf(st?: string): 'run' | 'ok' | 'err' | 'idle' | 'skip' {
   return 'idle';
 }
 
-function toFlow(g: GraphPayload, running: boolean, selectedId: string | null,
+async function layoutGraph(g: GraphPayload, running: boolean, selectedId: string | null,
   onSelect: (id: string) => void) {
-  // layered layout by topological depth (same algorithm as the classic UI)
+  // ELK layered layout replaces the hand-rolled depth columns: it minimizes
+  // edge crossings, routes edges orthogonally, and keeps fork/join bundles
+  // together — a fan-out reads as a fan-out instead of a grid of columns.
   const byId = new Map(g.nodes.map((n) => [n.id, n]));
-  const children = new Map<string, string[]>();
-  const indeg = new Map<string, number>();
-  g.nodes.forEach((n) => indeg.set(n.id, 0));
-  g.edges.forEach((e) => {
-    if (!byId.has(e.from) || !byId.has(e.to)) return;
-    if (!children.has(e.from)) children.set(e.from, []);
-    children.get(e.from)!.push(e.to);
-    indeg.set(e.to, (indeg.get(e.to) || 0) + 1);
-  });
-  const depth = new Map<string, number>();
-  const queue: string[] = [];
-  g.nodes.forEach((n) => {
-    if (!indeg.get(n.id)) {
-      depth.set(n.id, 0);
-      queue.push(n.id);
-    }
-  });
-  g.nodes.forEach((n) => {
-    if (!depth.has(n.id)) {
-      depth.set(n.id, 0);
-      queue.push(n.id);
-    }
-  });
-  while (queue.length) {
-    const id = queue.shift()!;
-    for (const ch of children.get(id) || []) {
-      if ((depth.get(ch) || 0) < (depth.get(id) || 0) + 1) depth.set(ch, (depth.get(id) || 0) + 1);
-      indeg.set(ch, (indeg.get(ch) || 1) - 1);
-      if (!indeg.get(ch)) queue.push(ch);
-    }
-  }
-  const cols = new Map<number, typeof g.nodes>();
-  g.nodes.forEach((n) => {
-    const d = depth.get(n.id) || 0;
-    if (!cols.has(d)) cols.set(d, []);
-    cols.get(d)!.push(n);
-  });
-
-  const nodes: AgentNodeType[] = [];
-  const depths = [...cols.keys()].sort((a, b) => a - b);
-  // Each depth column reserves width for its wrapped sub-columns so a
-  // wrapped fan-out never bleeds into the next depth column.
-  const colX = new Map<number, number>();
-  {
-    let xCursor = 0;
-    for (const d of depths) {
-      colX.set(d, xCursor);
-      const subCols = Math.max(1, Math.ceil(cols.get(d)!.length / MAX_ROWS));
-      xCursor += (subCols - 1) * (NW + WRAP_GAP) + (NW + GX);
-    }
-  }
-  depths.forEach((d) => {
-    cols.get(d)!.forEach((n, ri) => {
-      const sk = String(n.skill || n.id);
-      const sub = Math.floor(ri / MAX_ROWS);
-      const row = ri % MAX_ROWS;
-      nodes.push({
-        id: n.id,
-        type: 'agent',
-        // React Flow nodes are focusable by default, but without an explicit
-        // label a screen reader announced only the inner text with no skill or
-        // status context. Name each node so tabbing through a 40-node run is
-        // actually navigable.
-        ariaLabel: `${sk.replace(/agent$/i, '')} — ${n.status || 'pending'}`,
-        position: { x: (colX.get(d) || 0) + sub * (NW + WRAP_GAP), y: row * ROW_H },
-        data: {
-          cap: (sk.replace(/agent$/i, '').toUpperCase().slice(0, 20) || 'STEP') as string,
-          sub: ((sk.match(/agent$/i) ? sk : sk + 'Agent').slice(0, 26)) as string,
-          status: statusOf(n.status),
-          state: (n.status || '').slice(0, 12),
-          selected: n.id === selectedId,
-          onSelect: () => onSelect(n.id),
-        },
-      });
-    });
-  });
-  const edges: Edge[] = g.edges
-    .filter((e) => byId.has(e.from) && byId.has(e.to))
-    .map((e, i) => ({
+  const validEdges = (g.edges || []).filter((e) => byId.has(e.from) && byId.has(e.to));
+  const elkGraph = {
+    id: 'root',
+    layoutOptions: {
+      'elk.algorithm': 'layered',
+      'elk.direction': 'RIGHT',
+      'elk.edgeRouting': 'ORTHOGONAL',
+      'elk.layering.strategy': 'NETWORK_SIMPLEX',
+      'elk.spacing.nodeNode': '30',
+      'elk.layered.spacing.nodeNodeBetweenLayers': '90',
+      'elk.layered.considerModelOrder.strategy': 'PREFERRED',
+    },
+    children: g.nodes.map((n) => ({ id: n.id, width: NODE_W, height: NODE_H })),
+    edges: validEdges.map((e, i) => ({
       id: `${e.from}->${e.to}#${i}`,
-      source: e.from,
-      target: e.to,
-      type: 'smoothstep',
-      animated: running,
-      style: { stroke: running ? '#8b7cf6' : '#3a3a46', strokeWidth: 1.5 },
-    }));
+      sources: [e.from],
+      targets: [e.to],
+    })),
+  };
+  const positions = new Map<string, { x: number; y: number }>();
+  try {
+    const laid: { children?: { id: string; x?: number; y?: number }[] } =
+      await elk.layout(elkGraph as never);
+    for (const c of laid.children || []) {
+      positions.set(c.id, { x: c.x || 0, y: c.y || 0 });
+    }
+  } catch {
+    // Layout must never blank the page: fall back to a plain grid.
+    g.nodes.forEach((n, i) => {
+      positions.set(n.id, { x: (i % 4) * (NODE_W + 60), y: Math.floor(i / 4) * (NODE_H + 40) });
+    });
+  }
+  const nodes: AgentNodeType[] = g.nodes.map((n) => {
+    const sk = String(n.skill || n.id);
+    return {
+      id: n.id,
+      type: 'agent',
+      // React Flow nodes are focusable by default, but without an explicit
+      // label a screen reader announced only the inner text with no skill or
+      // status context. Name each node so tabbing through a 40-node run is
+      // actually navigable.
+      ariaLabel: `${sk.replace(/agent$/i, '')} — ${n.status || 'pending'}`,
+      position: positions.get(n.id) || { x: 0, y: 0 },
+      data: {
+        cap: (sk.replace(/agent$/i, '').toUpperCase().slice(0, 20) || 'STEP') as string,
+        sub: ((sk.match(/agent$/i) ? sk : sk + 'Agent').slice(0, 26)) as string,
+        status: statusOf(n.status),
+        state: (n.status || '').slice(0, 12),
+        selected: n.id === selectedId,
+        onSelect: () => onSelect(n.id),
+      },
+    };
+  });
+  const edges: Edge[] = validEdges.map((e, i) => ({
+    id: `${e.from}->${e.to}#${i}`,
+    source: e.from,
+    target: e.to,
+    type: 'smoothstep',
+    animated: running,
+    style: { stroke: running ? '#8b7cf6' : '#3a3a46', strokeWidth: 1.5 },
+  }));
   return { nodes, edges };
 }
 
@@ -157,6 +133,9 @@ export default function DagCanvas({
   /** Structure already fitted, so fitView runs on shape changes — not on
    *  every status flip (which would yank the viewport mid-inspection). */
   const fittedStruct = useRef('');
+  /** ELK layout is async: a stale layout finishing after a newer poll must
+   *  not overwrite it. Each effect run claims a sequence number. */
+  const layoutSeq = useRef(0);
 
   const sig = useMemo(() => {
     if (!graph) return '';
@@ -176,21 +155,25 @@ export default function DagCanvas({
   useEffect(() => {
     if (!graph || sig === lastSig.current) return; // signature guard — no churn
     lastSig.current = sig;
-    const f = toFlow(graph, running, selectedId, onSelect);
-    // Preserve user-dragged positions for nodes we already placed.
-    for (const n of f.nodes) {
-      const p = posRef.current.get(n.id);
-      if (p) n.position = p;
-    }
-    setNodes(f.nodes);
-    setEdges(f.edges);
-    if (structSig !== fittedStruct.current) {
-      fittedStruct.current = structSig;
-      // Fit AFTER ReactFlow commits the new nodes, on the next frame.
-      requestAnimationFrame(() => {
-        rfRef.current?.fitView({ padding: 0.2, maxZoom: 1 });
-      });
-    }
+    const mySeq = ++layoutSeq.current;
+    (async () => {
+      const f = await layoutGraph(graph, running, selectedId, onSelect);
+      if (layoutSeq.current !== mySeq) return; // superseded by a newer poll
+      // Preserve user-dragged positions for nodes we already placed.
+      for (const n of f.nodes) {
+        const p = posRef.current.get(n.id);
+        if (p) n.position = p;
+      }
+      setNodes(f.nodes);
+      setEdges(f.edges);
+      if (structSig !== fittedStruct.current) {
+        fittedStruct.current = structSig;
+        // Fit AFTER ReactFlow commits the new nodes, on the next frame.
+        requestAnimationFrame(() => {
+          rfRef.current?.fitView({ padding: 0.2, maxZoom: 1 });
+        });
+      }
+    })();
   }, [sig, structSig, graph, running, selectedId, setNodes, setEdges]);
 
   const handleNodesChange = useCallback(

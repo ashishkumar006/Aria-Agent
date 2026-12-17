@@ -165,6 +165,12 @@ damage available if it goes: a wrong revert silently destroys a line.
   Script `("read_file", …)` before `("edit_file", …)`.
 - [ ] Every mutation is decided from the state the server will restore **to**,
   so the review editor's baseline is the stored baseline and not the disk.
+- [ ] **Checkpoint restore is atomic for the in-session set.** Preflight
+  resolves every target and loads every blob before anything is written;
+  replacements are staged beside their targets, then applied; an apply
+  failure rolls the whole set back from the undo checkpoint. One file's
+  missing blob leaves EVERY file untouched (`restored: []`, `atomic: true`)
+  — `tests/test_code_agent_review.py::test_restore_is_atomic_when_a_blob_is_missing`.
 - [ ] A checkpoint restore captures what it replaces as a checkpoint of its own
   (`undo.id`), so restoring is reversible from the same panel.
 - [ ] CRLF files survive: byte comparisons, `split_lines` joiner, and writes
@@ -230,6 +236,13 @@ steps 2–5 and 13, which drive the same routes through a real agent turn.
 
 - [ ] Close the tab mid-run: the run keeps going, is listed in `/api/studio/runs`,
   and can be stopped from another tab by id.
+- [ ] **A second tab adopts a still-live run and tails it.** Start a run in
+  tab A; open tab B on the same session: B's replay finds the run live,
+  paints it working with a Stop button, and folds later frames in by
+  line-cursor polls (`/api/studio/runs/{id}?after=<lines>`) until the run
+  settles — answer, meta line and cost landing without a reload. (Reloading
+  the DRIVING tab is different: its own transport abort can stop the run;
+  that predates the tail and is not what this check covers.)
 - [ ] Reload the studio: the transcript of the newest finished run comes back
   from its JSONL, through the **same** reducer the live stream uses
   (`foldFrame`). A replayed run that renders differently from a live one is the
@@ -246,6 +259,14 @@ steps 2–5 and 13, which drive the same routes through a real agent turn.
 - [ ] The transcript records frames as they are sent, not at the end: a run that
   dies halfway still leaves the tool cards, the deltas and the unanswered
   approval.
+- [ ] **A parked approval survives a reload — as a card you can answer.**
+  The registry entry carries the exact permission frame, and
+  `GET /api/studio/pending-permission?sid=` hands it back (only to its
+  own session); the panel rebuilds the card from it and from the 3s
+  reattach poll while any run is `waiting`. Before this, reload folded
+  the frame into a dead tool row and the write timed out fail-closed
+  300s later behind a card nobody could see. Pinned in
+  `test_studio_runs.py` (`pending_permission`, eviction-wakes-waiter).
 - [ ] `MAX_RUNS_PER_SESSION` bound announces itself, and a truncated last line in
   a JSONL transcript is counted (`unreadable`) rather than crashing the replay.
 
@@ -299,6 +320,27 @@ steps 2–5 and 13, which drive the same routes through a real agent turn.
 - [ ] The ceilings on the chips come from the `started` frame (`max_hops`,
   `max_context_chars`), not from a constant copied into TypeScript.
 - [ ] The cost line is the gateway's, read from the run's **own** session id.
+- [ ] **Narration sequencing:** hop-boundary text joins with a space
+  (`…anything. Found…`, never `…anything.Found…`) in both the live stream
+  and replay (`hopBoundary` on the turn), and narration tense matches
+  reality — future intent before tools, past-tense report after results,
+  never a completed step re-announced as upcoming.
+- [ ] **The `+` attach dropdown** offers workspace files (fetched via the
+  mentions route), "@-search" (inserts `@` and opens the normal popup), and
+  **From disk…** (`POST /api/studio/pick-file`: OS picker, the pick is copied
+  into the first root under `.studio-attachments/` and its `@`-reference
+  inserted; cancel/unavailable says so in the menu). The dropdown — like the
+  mode/approval/model/effort `Menu`s — renders in a portal: the controls row
+  scrolls horizontally and clips absolute children painted above it.
+- [ ] **Thinking effort** (`Think` menu, next to the model): Default / Low /
+  Medium / High, persisted in `aria.studio.effort`, sent as `effort` and
+  forwarded to the gateway's `reasoning`; the menu hides itself when the
+  selected model reports no reasoning support (`supports_reasoning`), and the
+  run's meta line carries the effort it was sent with.
+- [ ] **Selecting text in either editor** (workbench or Explorer preview)
+  opens the selection popup (`path:lines`, snippet, question box); Ask
+  inserts `@<path> lines X–Y:` + the quoted snippet + the question into the
+  composer and focuses it. Escape/× dismisses without touching the text.
   Two runs that touched the same file must not share a cost column, and an
   unreachable ledger renders as `cost unknown`, never `$0.00`. A real $0 from a
   free model is legitimately `$0.0000` — check which one you are looking at.

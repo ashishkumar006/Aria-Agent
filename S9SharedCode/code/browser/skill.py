@@ -97,11 +97,26 @@ async def _fetch_html(url: str, timeout: float = 30.0) -> tuple[str, str]:
         return r.text, str(r.url)
 
 
+def _page_title(html: str) -> str:
+    """The document <title>, unescaped. trafilatura returns body text only, so
+    a goal like "report the exact page title" used to get a successful extract
+    with no title in it - a confident wrong answer at the cheapest layer."""
+    import html as _html
+    m = re.search(r"<title[^>]*>(.*?)</title>", html or "", re.I | re.S)
+    if not m:
+        return ""
+    return _html.unescape(re.sub(r"\s+", " ", m.group(1))).strip()
+
+
 def _extract(html: str) -> str:
     text = trafilatura.extract(
         html, include_links=True, include_formatting=False, favor_recall=True,
     )
-    return (text or "").strip()
+    text = (text or "").strip()
+    title = _page_title(html)
+    if title and title.lower() not in text.lower():
+        return f"Title: {title}\n\n{text}" if text else f"Title: {title}"
+    return text
 
 
 # ── Layer 1b: structured card extraction (DOM) ───────────────────────────────
@@ -242,7 +257,13 @@ def _resolve_url(node: NodeSpec) -> str:
             return s
     if meta_url:
         return meta_url
-    return str(node.inputs[0]).strip() if node.inputs else ""
+    if node.inputs:
+        last = str(node.inputs[0]).strip()
+        # Only a URL-ish input is a usable fallback. A bare goal sentence was
+        # navigated to literally and burned the wall clock in every layer; an
+        # empty result lets the caller derive a URL from the goal or fail fast.
+        return last if _is_http_url(last) else ""
+    return ""
 
 
 def _derive_start_url(goal: str) -> str:
@@ -284,7 +305,7 @@ class BrowserSkill:
                  artifacts_root: str | None = None,
                  max_steps_a11y: int = 12,
                  max_steps_vision: int = 12,
-                 wall_clock_s: float = 90.0,
+                 wall_clock_s: float = 0.0,
                  session: str | None = None):
         self.gateway_url = gateway_url
         self.agent_tag = agent_tag
@@ -299,9 +320,16 @@ class BrowserSkill:
         self.session = session
 
     def _deadline_exceeded(self, t0: float) -> bool:
-        return (time.time() - t0) >= self.wall_clock_s
+        # 0 (the default) means no wall-clock cap: the step caps
+        # (max_steps_a11y / max_steps_vision) already bound the loop, and the
+        # executor's Stop and node handling bound the run. A fixed 90s cut a
+        # legitimately slow multi-page interaction short.
+        return self.wall_clock_s > 0 and \
+            (time.time() - t0) >= self.wall_clock_s
 
-    def _remaining(self, t0: float) -> float:
+    def _remaining(self, t0: float) -> float | None:
+        if self.wall_clock_s <= 0:
+            return None                      # asyncio.wait_for: no timeout
         return max(1.0, self.wall_clock_s - (time.time() - t0))
 
     # ── public entry point ─────────────────────────────────────────────────
@@ -393,11 +421,19 @@ class BrowserSkill:
                 det = None
                 layer1_http_error = (layer1_http_error or "") + f" | L2a error: {e}"
             if det is not None:
-                return det if det.success else self._pack_error(
-                    url, goal, "interaction_failed",
-                    det.error or "deterministic path failed",
-                    elapsed=time.time() - t0, path="deterministic",
-                )
+                if det.success:
+                    return det
+                if det.gateway_blocked or \
+                        "gateway_blocked" in (det.note or "").lower():
+                    return self._pack_error(
+                        url, goal, "gateway_blocked",
+                        f"gateway_blocked: {det.note}",
+                        elapsed=time.time() - t0, path="deterministic")
+                # A plain L2a failure is NOT the end of the cascade: record it
+                # and let a11y/vision try. (`det.error` did not exist on
+                # DriverResult, so this branch used to raise.)
+                layer1_http_error = (layer1_http_error or "") + \
+                    f" | L2a failed: {det.note}"
 
         # ── Layer 2b: a11y ──────────────────────────────────────────────────
         if force_path == "vision":
@@ -438,6 +474,10 @@ class BrowserSkill:
                                     f"wall-clock {self.wall_clock_s}s exceeded before vision",
                                     elapsed=time.time() - t0, path="a11y")
 
+        # Record WHY a11y did not answer before paying for vision.
+        _a11y_note = (a11y_result.note or "a11y returned no answer")[:400]
+        print(f"[browser] a11y failed ({_a11y_note}); escalating to vision")
+
         # ── Layer 3: vision ─────────────────────────────────────────────────
         try:
             vis_result = await asyncio.wait_for(
@@ -462,7 +502,8 @@ class BrowserSkill:
         if vis_result.success:
             return self._pack_driver("vision", url, goal, vis_result,
                                      final_url=vis_result.final_url,
-                                     elapsed=time.time() - t0)
+                                     elapsed=time.time() - t0,
+                                     escalation=_a11y_note)
 
         last_err = (vis_result.note or a11y_result.note
                     or layer1_http_error or "all layers exhausted")
@@ -601,7 +642,13 @@ class BrowserSkill:
                 try:
                     kind = detect_gateway_block(await page.content())
                     if kind:
-                        return None
+                        # Surface the block instead of silently cascading:
+                        # a CAPTCHA in the deterministic layer used to look
+                        # like "no deterministic match" and burn the rest of
+                        # the wall clock in a11y/vision.
+                        return DriverResult(
+                            False, f"gateway_blocked: {kind} marker",
+                            gateway_blocked=True)
                 except Exception:
                     pass
                 for i, step in enumerate(selectors, start=1):
@@ -652,7 +699,7 @@ class BrowserSkill:
         )
 
     def _pack_driver(self, path, url, goal, drv_result,
-                     *, final_url, elapsed) -> AgentResult:
+                     *, final_url, elapsed, escalation: str = "") -> AgentResult:
         out = BrowserOutput(
             url=url, goal=goal, path=path,
             turns=getattr(drv_result, "turns", 0) or 0,
@@ -673,6 +720,11 @@ class BrowserSkill:
         out_dict = out.model_dump()
         out_dict["tokens_in"] = tokens_in
         out_dict["tokens_out"] = tokens_out
+        if escalation:
+            # Why the cheaper layer did not answer. Without this, a run that
+            # silently escalated a11y -> vision looked identical to one that
+            # chose vision, and vision is ~10x the per-turn cost.
+            out_dict["escalation"] = escalation
         return AgentResult(
             success=True, agent_name=self.NAME,
             output=out_dict, elapsed_s=elapsed,

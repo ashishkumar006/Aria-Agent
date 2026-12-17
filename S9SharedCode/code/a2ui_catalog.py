@@ -61,7 +61,52 @@ MAX_CELL_CHARS = 500
 
 
 class CatalogError(ValueError):
-    """A payload that does not belong to this catalog."""
+    """A payload that does not belong to this catalog.
+
+    Carries the same three fields everywhere a surface is produced or
+    accepted, so a caller (an HTTP route, the app builder, an AG-UI bridge)
+    can report a rejection without parsing the message:
+
+        path       where in the payload - "components[2].label", "/stats/runs"
+        component  the offending component id, when there is one
+        reason     the human-readable explanation (also `str(exc)`)
+
+    `path` and `component` are optional because not every rejection has one
+    (an unknown catalogId has no component). `reason` is never empty.
+    """
+
+    def __init__(self, message: str, *, path: str | None = None,
+                 component: str | None = None,
+                 reason: str | None = None):
+        super().__init__(message)
+        self.path = path
+        self.component = component
+        self.reason = reason or message
+
+    def detail(self) -> dict[str, Any]:
+        """The {path, component, reason} vocabulary as a plain dict."""
+        return {"path": self.path, "component": self.component,
+                "reason": self.reason}
+
+    def with_context(self, *, path: str | None = None,
+                     component: str | None = None) -> "CatalogError":
+        """Fill in a missing path/component and return self, for re-raising."""
+        if self.path is None:
+            self.path = path
+        if self.component is None:
+            self.component = component
+        return self
+
+
+def error_detail(exc: Any) -> dict[str, Any]:
+    """{path, component, reason} for any rejection, catalog or not.
+
+    One serializer for every surface boundary, so an HTTP route and a tool
+    result cannot drift in how they describe the same failure.
+    """
+    if isinstance(exc, CatalogError):
+        return exc.detail()
+    return {"path": None, "component": None, "reason": str(exc)}
 
 
 # ── the catalog ──────────────────────────────────────────────────────────────
@@ -356,7 +401,10 @@ FORBIDDEN_PROPS = frozenset({
 def catalog_document() -> dict[str, Any]:
     """The catalog as served to an agent, and as referenced by `catalogId`."""
     return {
+        # `version` is the field existing clients read; `protocolVersion`
+        # is the name the A2UI document uses. Both are the one constant.
         "version": PROTOCOL_VERSION,
+        "protocolVersion": PROTOCOL_VERSION,
         "catalogId": CATALOG_ID,
         "description": (
             "Aria console components. Declarative only: nothing in a payload is "
@@ -478,12 +526,13 @@ def validate_components(components: Any) -> list[dict[str, Any]]:
     one renders something that looks authoritative and is not.
     """
     if not isinstance(components, list):
-        raise CatalogError("components must be an array")
+        raise CatalogError("components must be an array", path="components")
     if not components:
-        raise CatalogError("components must not be empty")
+        raise CatalogError("components must not be empty", path="components")
     if len(components) > MAX_COMPONENTS:
         raise CatalogError(
-            f"{len(components)} components exceeds the limit of {MAX_COMPONENTS}")
+            f"{len(components)} components exceeds the limit of {MAX_COMPONENTS}",
+            path="components")
 
     seen_ids: set[str] = set()
     total_text = 0
@@ -491,24 +540,30 @@ def validate_components(components: Any) -> list[dict[str, Any]]:
 
     for i, raw in enumerate(components):
         if not isinstance(raw, dict):
-            raise CatalogError(f"components[{i}] must be an object")
+            raise CatalogError(f"components[{i}] must be an object",
+                               path=f"components[{i}]")
         cid = raw.get("id")
         if not isinstance(cid, str) or not cid.strip():
-            raise CatalogError(f"components[{i}].id must be a non-empty string")
+            raise CatalogError(f"components[{i}].id must be a non-empty string",
+                               path=f"components[{i}].id")
         if len(cid) > 64:
-            raise CatalogError(f"components[{i}].id is too long")
+            raise CatalogError(f"components[{i}].id is too long",
+                               path=f"components[{i}].id", component=cid)
         if cid in seen_ids:
-            raise CatalogError(f"duplicate component id {cid!r}")
+            raise CatalogError(f"duplicate component id {cid!r}",
+                               path=f"components[{i}].id", component=cid)
         seen_ids.add(cid)
 
         name = raw.get("component")
         if not isinstance(name, str):
-            raise CatalogError(f"components[{i}].component must be a string")
+            raise CatalogError(f"components[{i}].component must be a string",
+                               path=f"components[{i}].component")
         spec = CATALOG.get(name)
         if spec is None:
             raise CatalogError(
                 f"{cid}: unknown component {name!r}. This catalog has: "
-                + ", ".join(sorted(CATALOG)))
+                + ", ".join(sorted(CATALOG)),
+                path=f"components[{i}].component", component=cid)
 
         # The canonical wire shape is FLAT (`{"id", "component", ...props}`),
         # but this validator RETURNS `{id, component, props: {...}}` and every
@@ -521,9 +576,11 @@ def validate_components(components: Any) -> list[dict[str, Any]]:
         packed = raw.get("props")
         if packed is not None:
             if not isinstance(packed, dict):
-                raise CatalogError(f"{cid}.props must be an object")
+                raise CatalogError(f"{cid}.props must be an object",
+                                   path=f"{cid}.props", component=cid)
             if "props" in packed:
-                raise CatalogError(f"{cid}.props must not contain 'props'")
+                raise CatalogError(f"{cid}.props must not contain 'props'",
+                                   path=f"{cid}.props", component=cid)
             flat = {k: v for k, v in packed.items()
                     if k not in ("id", "component")}
             flat.update({k: v for k, v in raw.items() if k != "props"})
@@ -537,17 +594,20 @@ def validate_components(components: Any) -> list[dict[str, Any]]:
             if key in FORBIDDEN_PROPS and not (name == "Image" and key == "src"):
                 raise CatalogError(
                     f"{cid}: property {key!r} is not allowed. This catalog is "
-                    f"declarative; markup, styles and handlers are refused.")
+                    f"declarative; markup, styles and handlers are refused.",
+                    path=f"{cid}.{key}", component=cid)
             if name == "Image" and key == "src":
                 value = raw[key]
                 if not isinstance(value, str) or not value.lower().startswith("https://"):
                     raise CatalogError(
                         f"{cid} (Image): src must be an https:// URL; "
-                        f"other schemes and relative paths are refused.")
+                        f"other schemes and relative paths are refused.",
+                        path=f"{cid}.src", component=cid)
             if key not in spec["props"]:
                 raise CatalogError(
                     f"{cid} ({name}): unknown property {key!r}. Allowed: "
-                    + ", ".join(sorted(spec["props"])))
+                    + ", ".join(sorted(spec["props"])),
+                    path=f"{cid}.{key}", component=cid)
             # Enforce the declared enum. The type strings are machine-readable
             # (`enum:a|b|c`), and they were only ever descriptions — a Link
             # with `target: "https://elsewhere"` passed validation, which is
@@ -561,7 +621,8 @@ def validate_components(components: Any) -> list[dict[str, Any]]:
                 if isinstance(value, str) and value and value not in allowed:
                     raise CatalogError(
                         f"{cid} ({name}): {key}={value!r} is not one of "
-                        + ", ".join(sorted(allowed)))
+                        + ", ".join(sorted(allowed)),
+                        path=f"{cid}.{key}", component=cid)
 
         # Text budget, counted across the whole surface.
         for key, value in raw.items():
@@ -573,11 +634,13 @@ def validate_components(components: Any) -> list[dict[str, Any]]:
             if len(text) > MAX_TEXT_LEN:
                 raise CatalogError(
                     f"{cid}.{key} is {len(text)} chars; the limit is "
-                    f"{MAX_TEXT_LEN}. Split it or summarise.")
+                    f"{MAX_TEXT_LEN}. Split it or summarise.",
+                    path=f"{cid}.{key}", component=cid)
             total_text += len(text)
             if total_text > MAX_TOTAL_TEXT:
                 raise CatalogError(
-                    f"surface text exceeds {MAX_TOTAL_TEXT} chars in total")
+                    f"surface text exceeds {MAX_TOTAL_TEXT} chars in total",
+                    path=f"{cid}.{key}", component=cid)
 
         # Children: existence and cardinality.
         kids: list[str] = []
@@ -587,36 +650,53 @@ def validate_components(components: Any) -> list[dict[str, Any]]:
             value = raw[prop]
             if prop == "child":
                 if not isinstance(value, str):
-                    raise CatalogError(f"{cid}.child must be a component id")
+                    raise CatalogError(f"{cid}.child must be a component id",
+                                       path=f"{cid}.child", component=cid)
                 kids.append(value)
             else:
                 if not isinstance(value, list):
-                    raise CatalogError(f"{cid}.children must be an array of ids")
+                    raise CatalogError(f"{cid}.children must be an array of ids",
+                                       path=f"{cid}.children", component=cid)
                 if len(value) > MAX_NODES_PER_PARENT:
                     raise CatalogError(
                         f"{cid} has {len(value)} children; the limit is "
-                        f"{MAX_NODES_PER_PARENT}")
+                        f"{MAX_NODES_PER_PARENT}",
+                        path=f"{cid}.children", component=cid)
                 for k in value:
                     if not isinstance(k, str):
                         raise CatalogError(
-                            f"{cid}.children must contain only ids")
+                            f"{cid}.children must contain only ids",
+                            path=f"{cid}.children", component=cid)
                     kids.append(k)
 
         actions = [k for k in ("action",) if k in raw]
         if len(actions) > MAX_ACTIONS_PER_COMPONENT:
-            raise CatalogError(f"{cid} declares too many actions")
+            raise CatalogError(f"{cid} declares too many actions",
+                               path=f"{cid}.action", component=cid)
         if name in ("Action", "FilterChips", "Button"):
             if not str(raw.get("action") or "").strip():
                 raise CatalogError(
-                    f"{cid} ({name}) needs a non-empty `action` string")
+                    f"{cid} ({name}) needs a non-empty `action` string",
+                    path=f"{cid}.action", component=cid)
 
         if name == "Table":
-            normalised_rows = _validate_table(
-                cid, raw.get("columns"), raw.get("rows"))
+            try:
+                normalised_rows = _validate_table(
+                    cid, raw.get("columns"), raw.get("rows"))
+            except CatalogError as e:
+                # The table validator already names the field in its message;
+                # this attaches the structured form without 18 edits.
+                raise e.with_context(
+                    path=f"{cid}.rows" if ".rows" in str(e)
+                    else f"{cid}.columns", component=cid) from None
             if normalised_rows is not None:
                 raw["rows"] = normalised_rows
         elif name == "Sparkline":
-            _validate_series(cid, raw.get("series"))
+            try:
+                _validate_series(cid, raw.get("series"))
+            except CatalogError as e:
+                raise e.with_context(path=f"{cid}.series",
+                                     component=cid) from None
 
         out.append({"id": cid, "component": name,
                     "props": {k: v for k, v in raw.items()
@@ -629,13 +709,15 @@ def validate_components(components: Any) -> list[dict[str, Any]]:
         for kid in comp["_children"]:
             if kid not in seen_ids:
                 raise CatalogError(
-                    f"{comp['id']} references unknown child {kid!r}")
+                    f"{comp['id']} references unknown child {kid!r}",
+                    path=f"{comp['id']}.children", component=comp["id"])
 
     _check_depth(out)
 
     roots = [c["id"] for c in out if c["id"] == "root"]
     if not roots:
-        raise CatalogError('exactly one component must have id "root"')
+        raise CatalogError('exactly one component must have id "root"',
+                           path="root")
 
     # `_children` is working state for the depth check, derived from props.
     # Leaving it in the returned value shipped internal bookkeeping to the
@@ -795,7 +877,8 @@ def _check_depth(components: list[dict[str, Any]]) -> None:
                 continue
             if nid in on_path:
                 raise CatalogError(
-                    f"component cycle detected at {nid!r}")
+                    f"component cycle detected at {nid!r}",
+                    path=f"{nid}.children", component=nid)
             if nid in done:
                 continue
             done.add(nid)
@@ -814,14 +897,16 @@ def _check_depth(components: list[dict[str, Any]]) -> None:
                 # re-push that would have carried the check.
                 if cid in on_path:
                     raise CatalogError(
-                        f"component cycle detected at {cid!r}")
+                        f"component cycle detected at {cid!r}",
+                        path=f"{cid}.children", component=cid)
                 new_depth = depth + 1
                 if new_depth > depth_of.get(cid, -1):
                     depth_of[cid] = new_depth
                 if new_depth > MAX_DEPTH:
                     raise CatalogError(
                         f"nesting deeper than {MAX_DEPTH} levels "
-                        f"near {start!r}")
+                        f"near {start!r}",
+                        path=f"{start}.children", component=start)
                 if cid not in done:
                     stack.append((cid, False))
 
@@ -899,24 +984,34 @@ def _resolve_scalar_bindings(components: list[dict[str, Any]],
         props = dict(comp["props"])
         for key, value in list(props.items()):
             declared = spec.get("props", {}).get(key, "")
-            if declared not in ("text|literal", "number"):
+            # Every prop that can carry a scalar binding. Excluded are the
+            # structural ones (ids/id), `event` (an Action's action name is a
+            # string the client dispatches, never a pointer) and object/list
+            # props - `Action.args` is an object and `{"path": "C:\\x.pdf"}`
+            # there is a file argument, not a JSON-Pointer binding.
+            if (not declared or declared in ("ids", "id", "event", "object")
+                    or declared.startswith("list<")):
                 continue
             if not (isinstance(value, dict)
                     and isinstance(value.get("path"), str)):
                 continue
-            got = _resolve(data, value["path"])
+            pointer = value["path"]
+            got = _resolve(data, pointer)
             if isinstance(got, (dict, list)):
                 raise CatalogError(
                     f"{comp['id']}.{key} binds to a non-scalar value at "
-                    f"{value['path']!r}")
+                    f"{pointer!r}",
+                    path=f"{comp['id']}.{key}", component=comp["id"])
             if got is None:
                 raise CatalogError(
-                    f"{comp['id']}.{key} binds to {value['path']!r}, which "
-                    f"is not in the surface's data")
+                    f"{comp['id']}.{key} binds to {pointer!r}, which "
+                    f"is not in the surface's data",
+                    path=f"{comp['id']}.{key}", component=comp["id"])
             if isinstance(got, str) and len(got) > MAX_TEXT_LEN:
                 raise CatalogError(
                     f"{comp['id']}.{key} binds to {len(got)} chars; the "
-                    f"limit is {MAX_TEXT_LEN}")
+                    f"limit is {MAX_TEXT_LEN}",
+                    path=f"{comp['id']}.{key}", component=comp["id"])
             props[key] = got
         out.append({**comp, "props": props})
     return out
@@ -930,42 +1025,78 @@ def validate_surface(payload: Any) -> dict[str, Any]:
     components and still be a denial of service.
     """
     if not isinstance(payload, dict):
-        raise CatalogError("surface payload must be an object")
+        raise CatalogError("surface payload must be an object", path="")
     try:
         encoded = json.dumps(payload)
     except (TypeError, ValueError) as e:
-        raise CatalogError(f"surface is not JSON-serialisable: {e}")
+        raise CatalogError(f"surface is not JSON-serialisable: {e}", path="")
     if len(encoded) > 256 * 1024:
         raise CatalogError(
-            f"surface is {len(encoded)} bytes; the limit is 262144")
+            f"surface is {len(encoded)} bytes; the limit is 262144", path="")
 
     surface_id = payload.get("surfaceId")
     if not isinstance(surface_id, str) or not surface_id.strip():
-        raise CatalogError("surfaceId is required")
+        raise CatalogError("surfaceId is required", path="surfaceId")
+    # ':' is allowed because the Apps board namespaces its surfaces as
+    # "app:<id>"; it is legal in a DOM id and a JSON envelope.
     if len(surface_id) > 64 or not all(
-            ch.isalnum() or ch in "-_" for ch in surface_id):
+            ch.isalnum() or ch in "-_:" for ch in surface_id):
         raise CatalogError(
-            "surfaceId must be alphanumeric with - or _ (it appears in "
-            "message envelopes and DOM ids)")
+            "surfaceId must be alphanumeric with - _ or : (it appears in "
+            "message envelopes and DOM ids)", path="surfaceId")
 
     catalog_id = payload.get("catalogId") or CATALOG_ID
     if catalog_id != CATALOG_ID:
+        # Name both constants: a client negotiating needs to know which
+        # catalog AND which protocol version this agent actually speaks.
         raise CatalogError(
-            f"unknown catalogId {catalog_id!r}; this agent speaks {CATALOG_ID!r}")
+            f"unknown catalogId {catalog_id!r}; this agent speaks "
+            f"{CATALOG_ID!r} ({PROTOCOL_VERSION})", path="catalogId")
 
     data = payload.get("data")
     if data is not None and not isinstance(data, dict):
-        raise CatalogError("data must be an object")
+        raise CatalogError("data must be an object", path="data")
 
     components = validate_components(payload.get("components"))
     components = _resolve_scalar_bindings(components, data or {})
     root = payload.get("rootComponent") or "root"
     if not isinstance(root, str) or not root:
-        raise CatalogError("rootComponent must be a component id")
+        raise CatalogError("rootComponent must be a component id",
+                           path="rootComponent")
     # Preserve the declared root. Chat's normaliser may repair a non-root id
     # later; the app builder always emits "root", and the renderer needs the
     # field to survive validation or it shows "no root component".
     return {"surfaceId": surface_id, "catalogId": catalog_id,
-            "rootComponent": root,
+            "version": PROTOCOL_VERSION, "rootComponent": root,
             "data": data or {}, "components": components,
             "text": render_to_text(components, data or {})}
+
+
+def make_surface(components: Any, data: Any = None, *,
+                 surface_id: str, text: str | None = None) -> dict[str, Any]:
+    """The one producer of a surface envelope.
+
+    Both the model-generated path (`a2ui_surfaces.generate_surface`) and the
+    deterministic Apps board (`apps_a2ui`) go through this, so the two are
+    indistinguishable to a client: same keys, same catalog id, same protocol
+    version, same normalised components, same `text` fallback.
+
+    `text` is the reviewable plain-text form. When it is not supplied it is
+    rendered from the VALIDATED components, so bindings appear resolved rather
+    than as `{'path': ...}`. A supplied text is kept (it is a view of the
+    surface, not part of its security boundary) but bounded.
+    """
+    payload = {
+        "surfaceId": surface_id,
+        "catalogId": CATALOG_ID,
+        "version": PROTOCOL_VERSION,
+        "rootComponent": "root",
+        "components": components,
+    }
+    if data is not None:
+        payload["data"] = data
+    surface = validate_surface(payload)
+    if text is None:
+        text = render_to_text(surface["components"], surface.get("data") or {})
+    surface["text"] = str(text)[:MAX_TOTAL_TEXT]
+    return surface

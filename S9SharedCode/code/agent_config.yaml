@@ -196,23 +196,6 @@ author:
     whenever the user wants an artifact they can open, print or edit — not
     for a question that a chat answer satisfies.
 
-deck:
-  prompt: prompts/deck.md
-  # Same reasoning as author, and the measurement agrees: deck called
-  # render_document 42 times and web_search 5, and nothing else at all. The
-  # fetch_url / search_knowledge / recall_preferences it carried were never
-  # called once. Image supply included for the same reason as `author`.
-  tools_allowed: [render_document, read_artifact, web_search,
-                  search_images, fetch_image]
-  temperature: 0.4         # slide phrasing wants a little range
-  # Raised to the provider ceiling, same reasoning as author: a deck's
-  # `blocks` carry the same JSON overhead as a document's.
-  max_tokens: 65536
-  description: |
-    Builds a PowerPoint presentation: one idea per slide, short bullets,
-    tables for comparisons. Use for "make a deck", "slides for", "present
-    this to the team".
-
 formatter:
   prompt: prompts/formatter.md
   # THE FINAL ANSWER. This was 1500 tokens (~1,100 words), so a research
@@ -256,7 +239,17 @@ coder:
                   document_symbols, find_references, blast_radius,
                   preview_edit, apply_symbol_edit,
                   create_file, update_file, edit_file, delete_file,
-                  run_checks, git_inspect, index_document]
+                  run_checks, git_inspect, index_document,
+                  # Open a stored artifact an upstream node handed over as a
+                  # handle + preview, so the coder can reshape data that
+                  # arrives in any structure (the planner routes it here
+                  # for exactly that) instead of transforming an 800-char
+                  # preview of it.
+                  read_artifact,
+                  # Structured code delivery: the sandbox handoff reads the
+                  # submit_code call's `code` argument verbatim instead of
+                  # parsing the reply text (see skills._capture).
+                  submit_code]
   internal_successors: [sandbox_executor]
   temperature: 0.2
   # Was 1500. A real file edit - a new endpoint with types, error handling and
@@ -390,63 +383,3 @@ computer:
     would do. Sensitive commands return status 'pending' and wait for the
     user to approve in the UI. Use only when the user explicitly asks the
     agent to operate their computer.
-
-# Section skills. These are driven by the DAG, not the lightweight chat:
-# their tools live in the agent process because they share the persistent
-# parts/app stores and the job registry. Tools are fenced by this allowlist.
-part_analyst:
-  prompt: prompts/part_analyst.md
-  tools_allowed: [parts_list, part_get, part_analyse, part_set_view]
-  temperature: 0.1
-  max_tokens: 6000
-  description: |
-    Inspects one saved part version and reports its verdict, issues and
-    measured metrics. Read-only; never repairs, optimises or changes the
-    current version.
-
-part_engineer:
-  prompt: prompts/part_engineer.md
-  tools_allowed: [parts_list, part_get, part_analyse, part_repair,
-                  part_optimise, part_start_loop, part_job_status,
-                  part_cancel_job, part_export, part_set_view]
-  temperature: 0.2
-  max_tokens: 8000
-  description: |
-    Plans and executes measured mesh changes (repair, one pass, or a
-    bounded optimise loop) and saves every result as a new version. Never
-    invents metrics or version ids; reports the tools' real output.
-
-app_worker:
-  prompt: prompts/app_worker.md
-  tools_allowed: [app_list, app_get, app_build, app_action]
-  temperature: 0.2
-  max_tokens: 8000
-  description: |
-    Builds or changes a console A2UI app through the app tools. The app
-    builder owns the surface; this skill never invents components.
-
-# Deterministic section node used by the Apps endpoints. It skips the planner
-# and the extra LLM turn: the node metadata carries the build/action request
-# and `run_skill` invokes the existing app builder directly, still inside a
-# persisted DAG run.
-app_builder:
-  prompt: prompts/app_builder_skill.md
-  tools_allowed: []
-  temperature: 0.0
-  max_tokens: 200
-  description: |
-    Deterministic single-node DAG skill for Apps build/action requests. Used
-    by the Apps endpoints; the app builder owns the surface design.
-
-# Blender-class section skill: the bridge catalog is the source of truth for
-# operators and parameters. The headless worker and live GUI share one bridge.
-part_blender:
-  prompt: prompts/part_blender.md
-  tools_allowed: [blender_status, blender_catalog, blender_part_op,
-                  blender_part_render, blender_rna_get, blender_rna_set,
-                  blender_python]
-  temperature: 0.2
-  max_tokens: 9000
-  description: |
-    Runs real Blender operators, renders, RNA edits and Python (when enabled)
-    on a saved part, saving every successful mesh change as a new version.

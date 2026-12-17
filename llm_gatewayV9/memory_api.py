@@ -1381,6 +1381,37 @@ def _document_hit_payload(h, reg) -> dict:
     }
 
 
+@_doc_router.post("/v1/documents/chunk")
+async def documents_chunk(request: Request):
+    """The canonical chunker, exposed so every indexer uses ONE implementation.
+
+    Uploaded documents are chunked by `documents.chunker`; the agent's
+    `index_document` tool used its own sliding-window counter, so the same file
+    indexed two ways was cut differently (mid-sentence on the agent path).
+    This endpoint lets the agent use the upload chunker without importing
+    across the two projects.
+    """
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    if not isinstance(body, dict):
+        return JSONResponse(status_code=400,
+                            content={"error": "body must be an object"})
+    text = str(body.get("text") or "")
+    if not text.strip():
+        return {"chunks": [], "target_words": 0}
+    from dataclasses import asdict
+    from documents.chunker import DEFAULT_TARGET_WORDS, chunk_text
+    try:
+        target = int(body.get("target_words") or DEFAULT_TARGET_WORDS)
+    except (TypeError, ValueError):
+        target = DEFAULT_TARGET_WORDS
+    target = max(30, target)
+    chunks = chunk_text(text, target_words=target)
+    return {"chunks": [asdict(c) for c in chunks], "target_words": target}
+
+
 @_doc_router.post("/v1/documents/search")
 async def documents_search(request: Request):
     """Retrieval-only search over ENABLED documents.

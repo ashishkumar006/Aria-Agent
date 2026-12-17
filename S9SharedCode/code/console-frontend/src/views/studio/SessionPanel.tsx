@@ -30,7 +30,7 @@ const RUN_ICON: Record<string, ReactNode> = {
 };
 
 function runIcon(status?: string) {
-  return RUN_ICON[status || ''] ?? <Circle size={12} className="text-zinc-500" />;
+  return RUN_ICON[status || ''] ?? <Circle size={12} className="text-zinc-400" />;
 }
 
 function ago(ts?: number): string {

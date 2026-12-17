@@ -186,16 +186,16 @@ export function Splitter({ split, label, vertical = true }: {
         ? 'Drag to resize · arrows nudge · Shift+arrows move far'
         : 'Not resizable at this width'}
       className={
-        'group/split relative flex-none bg-glass-border hover:bg-accent/40 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-[-1px] focus-visible:outline-accent '
+        'group/split relative flex-none bg-transparent focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-[-1px] focus-visible:outline-accent '
         + (vertical ? 'w-[4px] cursor-col-resize ' : 'h-[4px] cursor-row-resize ')
         + (split.live ? '' : 'opacity-40 ')
       }
     >
-      {/* A 3px divider is invisible until you find it by accident. A short
-          accent grip that appears on hover says "this edge moves" without
-          adding chrome to the resting layout. */}
+      {/* No resting bar: the divider is an invisible hit area; the grip pill
+          only appears while hovering/focusing it, so the layout reads as
+          seamless panes with a discoverable resize edge. */}
       <span aria-hidden className={
-        'pointer-events-none absolute left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2 rounded-full bg-white/15 transition-colors group-hover/split:bg-accent/60 '
+        'pointer-events-none absolute left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2 rounded-full bg-white/25 opacity-0 transition-opacity group-hover/split:opacity-100 group-focus-visible/split:opacity-100 '
         + (vertical ? 'h-5 w-[6px] ' : 'h-[6px] w-5 ')
       } />
     </div>

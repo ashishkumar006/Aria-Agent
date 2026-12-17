@@ -134,37 +134,37 @@ export function Sessions({ sid, sessions, loading, error, onSwitch, onNew,
             the title of the column. */}
         <div className="flex items-center gap-2 px-1">
           <span aria-hidden
-                className="flex h-7 w-7 flex-none items-center justify-center rounded-lg bg-white/10 text-zinc-400">
-            <Code2 size={14} />
+                className="flex h-7 w-7 flex-none items-center justify-center rounded-sm bg-white/10 text-zinc-400">
+            <Code2 size={13} />
           </span>
           <span className="min-w-0 flex-1">
-            <span className="block text-[15px] font-bold leading-tight tracking-tight text-zinc-100">Studio</span>
+            <span className="block text-[14px] font-bold leading-tight tracking-tight text-zinc-100">Studio</span>
             <span className="block truncate text-[10px] uppercase tracking-[0.14em] text-zinc-muted">
               sessions · folders · agents
             </span>
           </span>
           {/* The console rail always carries its own count, and a bare list
               cannot say whether it is showing everything. */}
-          <span className="flex-none rounded-full border border-glass-border bg-white/5 px-2.5 py-0.5 text-[10.5px] font-bold tabular-nums text-zinc-400">
+          <span className="flex-none rounded-full border border-glass-border bg-white/5 px-2.5 py-0.5 text-[10px] font-bold tabular-nums text-zinc-400 ide-mono">
             {sessions.filter((s) => !s.archived).length}
           </span>
         </div>
         <button type="button" onClick={onNew}
-                className="flex items-center justify-center gap-1.5 rounded-md bg-zinc-100 px-3.5 py-2 text-xs font-bold text-[#161616] transition-colors hover:brightness-110">
-          <Plus size={13} />
-          New session
+                className="flex items-center justify-center gap-1.5 rounded-sm bg-accent px-3 py-1.5 text-xs font-bold text-[#0b0b0e] transition-colors duration-150 hover:brightness-110">
+          <Plus size={12} />
+          <span className="font-mono">New session</span>
         </button>
-        <div className="flex h-8 items-center gap-2 rounded-md border border-glass-border bg-black/40 px-2 transition-colors focus-within:border-white/20">
-          <Search size={12} className="flex-none text-zinc-muted" />
+        <div className="flex h-7 items-center gap-1.5 rounded-sm border border-glass-border bg-black/40 px-2 transition-colors duration-150 ide-focus focus-within:border-accent/50">
+          <Search size={11} className="flex-none text-zinc-400" />
           <input value={filter} onChange={(e) => setFilter(e.target.value)}
                  placeholder="Search sessions"
                  aria-label="Search sessions"
-                 className="min-w-0 flex-1 bg-transparent text-xs outline-none placeholder:text-zinc-muted" />
+                 className="min-w-0 flex-1 bg-transparent font-mono text-[11px] outline-none placeholder:text-zinc-muted" />
           {!!filter && (
             <button type="button" onClick={() => setFilter('')}
                     aria-label="Clear the search"
-                    className="flex h-5 w-5 flex-none items-center justify-center rounded text-zinc-muted hover:bg-white/5 hover:text-zinc-100">
-              <X size={12} />
+                    className="flex h-5 w-5 flex-none items-center justify-center rounded-sm text-zinc-400 hover:bg-white/5 hover:text-zinc-200 transition-colors duration-150">
+              <X size={10} />
             </button>
           )}
         </div>
@@ -175,17 +175,17 @@ export function Sessions({ sid, sessions, loading, error, onSwitch, onNew,
           <button type="button"
                   onClick={() => setPicking((v) => !v)}
                   aria-expanded={picking}
-                  className="flex min-w-0 flex-1 items-center gap-2 rounded-md border border-glass-border bg-black/40 px-2 py-1.5 text-left text-xs text-zinc-200 transition-colors hover:border-white/20">
-            <FolderTree size={12} aria-hidden className="flex-none text-zinc-muted" />
-            <span className="min-w-0 flex-1 truncate">
+                  className="flex min-w-0 flex-1 items-center gap-1 rounded-sm border border-glass-border bg-black/40 px-2 py-1 text-left font-mono text-[11px] text-zinc-200 transition-colors duration-150 hover:border-white/20">
+            <FolderTree size={11} aria-hidden className="flex-none text-zinc-400" />
+            <span className="min-w-0 flex-1 truncate ide-mono">
               {workspace || 'All workspaces'}
             </span>
-            <ChevronDown size={12} aria-hidden className="flex-none text-zinc-muted" />
+            <ChevronDown size={10} aria-hidden className="flex-none text-zinc-400" />
           </button>
           <button type="button" onClick={onReload} title="Re-read the session list"
                   aria-label="Re-read the session list"
-                  className="flex h-[30px] w-[30px] items-center justify-center rounded-md border border-glass-border text-zinc-400 transition-colors hover:border-white/20 hover:bg-white/5 hover:text-zinc-100">
-            <RefreshCw size={12} />
+                  className="flex h-7 w-7 items-center justify-center rounded-sm border border-glass-border text-zinc-400 transition-colors duration-150 hover:border-white/20 hover:bg-white/5 hover:text-zinc-200">
+            <RefreshCw size={11} />
           </button>
         </div>
         {picking && (
@@ -193,21 +193,21 @@ export function Sessions({ sid, sessions, loading, error, onSwitch, onNew,
                className="absolute left-3 right-3 top-full z-20 mt-1 overflow-hidden rounded-md border border-glass-border bg-surface-1 shadow-depth">
             <button type="button" role="menuitem"
                     onClick={() => { setWorkspace(''); setPicking(false); }}
-                    className={'block w-full px-3 py-1.5 text-left text-xs hover:bg-white/5 '
+                    className={'block w-full px-2.5 py-1 text-left font-mono text-[11px] hover:bg-white/5 '
                       + (workspace ? 'text-zinc-300' : 'text-zinc-100')}>
               All workspaces
             </button>
             {workspaces.map((w) => (
               <button key={w} type="button" role="menuitem"
                       onClick={() => { setWorkspace(w); setPicking(false); }}
-                      className={'block w-full truncate px-3 py-1.5 text-left text-xs hover:bg-white/5 '
+                      className={'block w-full truncate px-2.5 py-1 text-left font-mono text-[11px] hover:bg-white/5 '
                         + (workspace === w ? 'text-zinc-100' : 'text-zinc-300')}>
                 {w}
               </button>
             ))}
             <button type="button" role="menuitem"
                     onClick={() => { setPicking(false); onAddFolder(); }}
-                    className="block w-full border-t border-glass-border px-3 py-1.5 text-left text-xs text-zinc-muted hover:bg-white/5">
+                    className="block w-full border-t border-glass-border px-2.5 py-1 text-left font-mono text-[11px] text-zinc-muted hover:bg-white/5">
               Open a folder in this session…
             </button>
           </div>
@@ -244,26 +244,26 @@ export function Sessions({ sid, sessions, loading, error, onSwitch, onNew,
                           onClick={() => toggleGroup(g.key)}
                           aria-expanded={!isCollapsed}
                           aria-label={`${isCollapsed ? 'Expand' : 'Collapse'} the sessions in ${g.name}`}
-                          className="flex min-w-0 flex-1 items-center gap-1.5 rounded-md px-2 py-1 text-left text-zinc-400 transition-colors hover:bg-white/[0.04] hover:text-zinc-200">
+                          className="flex min-w-0 flex-1 items-center gap-1 rounded-sm px-2 py-1 text-left font-mono text-[11px] text-zinc-400 transition-colors duration-150 hover:bg-white/[0.04] hover:text-zinc-200">
                     {isCollapsed
-                      ? <ChevronRight size={10} aria-hidden className="flex-none" />
-                      : <ChevronDown size={10} aria-hidden className="flex-none" />}
-                    <Folder size={11} aria-hidden className="flex-none text-zinc-500" />
-                    <span className="min-w-0 flex-1 truncate text-[11px] font-semibold uppercase tracking-[0.1em]">{g.name}</span>
+                      ? <ChevronRight size={9} aria-hidden className="flex-none" />
+                      : <ChevronDown size={9} aria-hidden className="flex-none" />}
+                    <Folder size={10} aria-hidden className="flex-none text-zinc-400" />
+                    <span className="min-w-0 flex-1 truncate font-mono text-[10.5px] font-semibold uppercase tracking-[0.1em] ide-mono">{g.name}</span>
                     {!!live && (
-                      <span className="flex-none rounded-full bg-white/10 px-1.5 py-px text-[9.5px] font-bold tabular-nums leading-none text-zinc-200" title={`${live} session${live === 1 ? '' : 's'} working`}>
+                      <span className="flex-none rounded-full bg-white/10 px-1.5 py-px text-[10px] font-bold tabular-nums leading-none text-zinc-200" title={`${live} session${live === 1 ? '' : 's'} working`}>
                         {live}
                       </span>
                     )}
-                    <span className="flex-none text-[9.5px] tabular-nums text-zinc-600">{g.sessions.length}</span>
+                    <span className="flex-none text-[10px] tabular-nums text-zinc-400 ide-mono">{g.sessions.length}</span>
                   </button>
                   {!!seedPath && (
                     <button type="button"
                             onClick={() => onNewInFolder(g.name, g.sessions[0]?.sid || '', seedPath)}
                             title={`New session in ${g.name}`}
                             aria-label={`New session in ${g.name}`}
-                            className="flex h-6 w-6 flex-none items-center justify-center rounded-md text-zinc-500 transition-colors hover:bg-white/10 hover:text-zinc-100">
-                      <Plus size={12} />
+                            className="flex h-5 w-5 flex-none items-center justify-center rounded-sm text-zinc-400 transition-colors duration-150 hover:bg-white/10 hover:text-zinc-200">
+                      <Plus size={11} />
                     </button>
                   )}
                   </div>
@@ -281,7 +281,7 @@ export function Sessions({ sid, sessions, loading, error, onSwitch, onNew,
           <div className="mt-2">
             <button type="button" onClick={() => setShowArchived((v) => !v)}
                     aria-expanded={showArchived}
-                    className="flex w-full items-center gap-1.5 rounded-md px-2 py-1 text-left text-zinc-500 transition-colors hover:bg-white/[0.04] hover:text-zinc-300">
+                    className="flex w-full items-center gap-1 rounded-sm px-2 py-1 text-left font-mono text-[11px] text-zinc-400 transition-colors duration-150 hover:bg-white/[0.04] hover:text-zinc-300">
               {showArchived
                 ? <ChevronDown size={10} aria-hidden className="flex-none" />
                 : <ChevronRight size={10} aria-hidden className="flex-none" />}
@@ -296,17 +296,17 @@ export function Sessions({ sid, sessions, loading, error, onSwitch, onNew,
         )}
       </div>
 
-      <div className="flex flex-none items-center gap-2 border-t border-glass-border px-3 py-2.5">
+      <div className="flex flex-none items-center gap-1 border-t border-glass-border px-3 py-2">
         <span aria-hidden
-              className="flex h-6 w-6 flex-none items-center justify-center rounded-full border border-glass-border bg-white/[0.06] text-[10px] font-semibold text-zinc-300">
+              className="flex h-5 w-5 flex-none items-center justify-center rounded-full border border-glass-border bg-white/[0.06] text-[10px] font-semibold text-zinc-300">
           {(who || 'local').slice(0, 2).toUpperCase()}
         </span>
-        <span className="min-w-0 flex-1 truncate text-[11px] text-zinc-400" title={who}>
+        <span className="min-w-0 flex-1 truncate font-mono text-[11px] text-zinc-400" title={who}>
           {who || 'this machine'}
         </span>
         <a href="/settings" title="Aria settings" aria-label="Aria settings"
-           className="flex h-6 w-6 flex-none items-center justify-center rounded-md text-zinc-500 transition-colors hover:bg-white/5 hover:text-zinc-200">
-          <Settings size={12} />
+           className="flex h-5 w-5 flex-none items-center justify-center rounded-sm text-zinc-400 transition-colors duration-150 hover:bg-white/5 hover:text-zinc-200">
+          <Settings size={11} />
         </a>
       </div>
     </nav>
@@ -338,18 +338,18 @@ function Row({ s, current, onSwitch, onArchive }: {
               aria-current={current ? 'true' : undefined}
               className="flex min-w-0 flex-1 items-center gap-2 rounded-md px-2 py-1.5 text-left">
         <span className={
-          'min-w-0 flex-1 truncate text-[12px] leading-tight '
+          'min-w-0 flex-1 truncate font-mono text-[12px] leading-tight '
           + (current ? 'font-semibold text-zinc-50' : 'text-zinc-200')}>
           {title}
         </span>
-        <span className="flex-none text-[10px] tabular-nums leading-none text-zinc-600">{time}</span>
+        <span className="flex-none text-[10px] tabular-nums leading-none text-zinc-400 ide-mono">{time}</span>
       </button>
       <button type="button"
               onClick={(e) => { e.stopPropagation(); onArchive(s.sid, !s.archived); }}
               aria-label={s.archived ? `Restore ${title}` : `Archive ${title}`}
               title={s.archived ? 'Restore to Active — nothing on disk changes'
                                  : 'Archive — nothing on disk changes'}
-              className="flex h-6 w-6 flex-none items-center justify-center self-center rounded-md text-zinc-500 opacity-0 transition-opacity hover:bg-white/5 hover:text-zinc-100 focus-visible:opacity-100 group-focus-within:opacity-100 group-hover:opacity-100">
+              className="flex h-6 w-6 flex-none items-center justify-center self-center rounded-md text-zinc-400 opacity-0 transition-opacity hover:bg-white/5 hover:text-zinc-100 focus-visible:opacity-100 group-focus-within:opacity-100 group-hover:opacity-100">
         {s.archived ? <RotateCcw size={11} /> : <Archive size={11} />}
       </button>
     </div>

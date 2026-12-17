@@ -145,20 +145,26 @@ SCHEMAS: dict[str, dict] = {
     ),
     "app_list": _tool(
         "app_list",
-        "List saved console apps with id, name, kind, schedule and counts.",
+        "List saved console apps with id, name, kind, schedule and counts. "
+        "Returns the app-tool envelope {ok, app, surface, error}: for a list, "
+        "app is null, surface is null, and the rows are under `apps`.",
         {"limit": {"type": "integer"}},
     ),
     "app_get": _tool(
         "app_get",
-        "Read one saved app's spec summary and current surface metadata.",
+        "Read one saved app's spec summary and current surface. Returns the "
+        "app-tool envelope {ok, app, surface, error}: app is the row summary "
+        "(id, name, kind, version, schedule), surface is the validated "
+        "surface or null, error is a message or null.",
         {"app": {"type": "string", "description": "App id or exact name."}},
         ["app"],
     ),
     "app_build": _tool(
         "app_build",
         "Build a new agent-designed A2UI app from a description and save it. "
-        "Returns the created app id and summary. Do not invent a surface; this "
-        "tool owns the builder call and validation.",
+        "Returns the app-tool envelope {ok, app, surface, error}: app is the "
+        "created app, surface is the validated surface it saved. Do not "
+        "invent a surface; this tool owns the builder call and validation.",
         {"description": {"type": "string"},
          "name": {"type": "string"}},
         ["description"],
@@ -166,14 +172,95 @@ SCHEMAS: dict[str, dict] = {
     "app_action": _tool(
         "app_action",
         "Send an action and optional input to an existing A2UI app. The app "
-        "builder updates the surface and the new version is saved. Use for "
-        "filter/submit/next actions the user asks the assistant to perform.",
+        "builder updates the surface and the new version is saved. Returns "
+        "the app-tool envelope {ok, app, surface, error}: app is the updated "
+        "app, surface is the saved surface. Use for filter/submit/next "
+        "actions the user asks the assistant to perform.",
         {"app": {"type": "string"},
          "action": {"type": "string"},
          "input": {"type": "object"}},
         ["app", "action"],
     ),
 }
+
+# The four app tools share one result envelope so a caller never has to
+# branch on which tool it called:
+#   {"ok": bool, "app": {...}|None, "surface": {...}|None, "error": str|None}
+# Legacy keys (apps, app_id, surface_components, ...) stay alongside it.
+APP_TOOL_NAMES = frozenset({"app_list", "app_get", "app_build", "app_action"})
+APP_ENVELOPE_KEYS = ("ok", "app", "surface", "error")
+
+
+def _app_envelope(*, app: dict | None = None, surface: dict | None = None,
+                  error: str | None = None, **extra: Any) -> dict:
+    """The one result shape for every app tool.
+
+    `ok` is derived from `error` so a caller cannot return a failure that
+    claims success. Extra keyword arguments are legacy fields kept for
+    backward compatibility with prompts that already read them.
+    """
+    out: dict[str, Any] = {"ok": error is None, "app": app,
+                          "surface": surface, "error": error}
+    # Legacy fields ride alongside, but can never overwrite the envelope.
+    out.update({k: v for k, v in extra.items() if k not in APP_ENVELOPE_KEYS})
+    return out
+
+
+def _app_brief(row: dict, spec: dict | None = None) -> dict:
+    """The `app` member of the envelope: id, name, kind, version, schedule.
+
+    `version` is the A2UI protocol version the app's surface speaks (null for
+    a tracker app with no surface), which is what a client has to negotiate
+    against; it is not a per-app revision number.
+    """
+    import a2ui_catalog as _cat
+    spec = spec if isinstance(spec, dict) else {}
+    kind = row.get("kind") or spec.get("kind")
+    own_surface = spec.get("surface")
+    version = (own_surface or {}).get("version") \
+        if isinstance(own_surface, dict) else None
+    if version is None and kind == "a2ui":
+        version = _cat.PROTOCOL_VERSION
+    return {
+        "id": row.get("id"),
+        "name": row.get("name") or spec.get("name"),
+        "kind": kind,
+        "version": version,
+        "schedule": row.get("schedule") or spec.get("schedule"),
+        "description": row.get("description") or spec.get("description", ""),
+        "count": row.get("count"),
+        "refreshed_at": row.get("refreshed_at"),
+        "error": row.get("error"),
+    }
+
+
+def _surface_envelope(surface: Any) -> dict | None:
+    """The `surface` member: a validated surface, or None.
+
+    Every app tool that hands a surface back runs it through the catalog
+    first, so a stored surface that no longer validates is reported rather
+    than forwarded.
+    """
+    if not isinstance(surface, dict) or not surface.get("components"):
+        return None
+    import a2ui_catalog as _cat
+    clean = _cat.validate_surface(surface)
+    return {
+        "surfaceId": clean["surfaceId"],
+        "catalogId": clean["catalogId"],
+        "version": clean.get("version") or _cat.PROTOCOL_VERSION,
+        "components": clean["components"],
+        "data": clean.get("data") or {},
+        "text": clean.get("text") or "",
+    }
+
+
+def _surface_or_error(surface: Any) -> tuple[dict | None, str | None]:
+    """(envelope, error) - a bad stored surface must not hide the app itself."""
+    try:
+        return _surface_envelope(surface), None
+    except Exception as exc:  # noqa: BLE001 - reported, not raised
+        return None, f"surface rejected: {type(exc).__name__}: {exc}"[:600]
 
 
 def _summary(part: dict) -> dict:
@@ -241,9 +328,14 @@ async def _app_build(args: dict) -> dict:
     if args.get("name"):
         spec["name"] = str(args["name"])[:80]
     created = store.create_app(spec)
-    return {"ok": True, "app_id": created["id"], "name": created["name"],
-            "kind": created["kind"], "schedule": created.get("schedule"),
-            "surface_components": len((created.get("surface") or {}).get("components") or [])}
+    return _app_envelope(
+        app=_app_brief(created, created),
+        surface=_surface_envelope(created.get("surface")),
+        # Legacy fields, kept because prompts already read them.
+        app_id=created["id"], name=created["name"], kind=created["kind"],
+        schedule=created.get("schedule"),
+        surface_components=len((created.get("surface") or {}).get("components")
+                               or []))
 
 
 async def _app_action(args: dict) -> dict:
@@ -267,8 +359,13 @@ async def _app_action(args: dict) -> dict:
                                     updated.get("state"), event)
     if saved is None:
         raise ValueError("app disappeared while the action ran")
-    return {"ok": True, "app_id": app["id"], "action": action,
-            "surface_components": len((saved.get("surface") or {}).get("components") or [])}
+    return _app_envelope(
+        app=_app_brief(saved, saved),
+        surface=_surface_envelope(saved.get("surface")),
+        # Legacy fields, kept because prompts already read them.
+        app_id=app["id"], action=action,
+        surface_components=len((saved.get("surface") or {}).get("components")
+                               or []))
 
 
 async def dispatch(name: str, args: dict | None) -> str | None:
@@ -403,27 +500,36 @@ async def dispatch(name: str, args: dict | None) -> str | None:
             import apps as app_store
             limit = max(1, min(int(a.get("limit") or 30), 100))
             rows = app_store.list_apps()[:limit]
-            return json.dumps({"ok": True, "apps": [
+            return json.dumps(_app_envelope(apps=[
                 {k: r.get(k) for k in ("id", "name", "kind", "schedule",
                                        "count", "refreshed_at", "error")}
-                for r in rows]})
+                for r in rows]))
         if name == "app_get":
             import apps as app_store
             row = _resolve_app(str(a.get("app") or ""))
             detail = app_store.get_app(row["id"]) or {}
-            surface = detail.get("surface") or {}
-            return json.dumps({
-                "ok": True, "id": row["id"], "name": row["name"],
-                "kind": row.get("kind"), "schedule": row.get("schedule"),
-                "description": detail.get("spec", {}).get("description", ""),
-                "surface_components": len(surface.get("components") or []),
-                "surface_id": surface.get("surfaceId"),
-                "refresh_prompt": detail.get("spec", {}).get("refresh_prompt", ""),
-            })
+            spec = detail.get("spec") or {}
+            stored = detail.get("surface") or {}
+            surface, surface_error = _surface_or_error(stored)
+            return json.dumps(_app_envelope(
+                app=_app_brief(row, spec),
+                surface=surface, error=surface_error,
+                # Legacy fields, kept because prompts already read them.
+                id=row["id"], name=row["name"], kind=row.get("kind"),
+                schedule=row.get("schedule"),
+                description=spec.get("description", ""),
+                surface_components=len(stored.get("components") or []),
+                surface_id=stored.get("surfaceId"),
+                refresh_prompt=spec.get("refresh_prompt", "")))
         if name == "app_build":
             return json.dumps(await _app_build(a))
         if name == "app_action":
             return json.dumps(await _app_action(a))
         return json.dumps({"ok": False, "error": f"unknown local tool {name}"})
     except Exception as exc:
-        return json.dumps({"ok": False, "error": f"{type(exc).__name__}: {exc}"[:600]})
+        message = f"{type(exc).__name__}: {exc}"[:600]
+        if name in APP_TOOL_NAMES:
+            # Even a failure keeps the envelope's shape: a caller that reads
+            # `result["error"]` must not have to know which tool it called.
+            return json.dumps(_app_envelope(error=message))
+        return json.dumps({"ok": False, "error": message})

@@ -3,6 +3,9 @@ import { ChevronDown, ChevronUp } from 'lucide-react';
 import * as monaco from 'monaco-editor';
 import type { StudioHunk } from '../../api';
 import { editorLanguage } from '../../components/MonacoEditor';
+import { anchorLine } from './anchors';
+
+export { anchorLine } from './anchors';
 
 /* Review mode — the diff a human decides, not a patch a human applies.
 
@@ -57,20 +60,6 @@ interface Props {
   onHandle: (h: ReviewHandle | null) => void;
 }
 
-/** 1-based line the hunk's own block ends on inside `lines`, or -1. */
-function anchorLine(lines: string[], h: StudioHunk): number {
-  const block = h.new && h.new.length ? h.new : h.old;
-  if (!block.length || lines.length < block.length) return -1;
-  for (let i = 0; i + block.length <= lines.length; i += 1) {
-    let same = true;
-    for (let j = 0; j < block.length; j += 1) {
-      if (lines[i + j] !== block[j]) { same = false; break; }
-    }
-    if (same) return i + block.length;
-  }
-  return -1;
-}
-
 export default function ReviewEditor({
   path, lang, base, body, hunks, busy, dirty, conflict, ariaLabel,
   onApply, onChange, onHandle,
@@ -117,7 +106,7 @@ export default function ReviewEditor({
     const count = hs.length;
     const row = document.createElement('div');
     row.className = 'flex items-center gap-2 border-y border-glass-border '
-      + 'bg-surface-1 px-3 py-1 text-[11px]';
+      + 'bg-surface-1 px-3 py-1 text-[11px] ide-mono';
     row.dataset.hunk = h.id;
     /* Monaco puts `.view-zones` (index 2) BEFORE `.view-lines` (index 3), both
        absolutely positioned with `z-index: auto`, so the text layer paints over
@@ -129,14 +118,14 @@ export default function ReviewEditor({
     row.style.zIndex = '30';
 
     const label = document.createElement('span');
-    label.className = 'text-zinc-muted';
+    label.className = 'text-zinc-400 ide-mono';
     label.textContent = `hunk ${i + 1}/${count} · +${h.added} −${h.removed}`;
     row.appendChild(label);
 
     const note = comments.current.get(h.id);
     if (note) {
       const c = document.createElement('span');
-      c.className = 'min-w-0 max-w-[45%] truncate text-zinc-300';
+      c.className = 'min-w-0 max-w-[45%] truncate text-zinc-300 ide-mono';
       c.textContent = `💬 ${note}`;
       c.title = note;
       row.appendChild(c);
@@ -172,14 +161,14 @@ export default function ReviewEditor({
       });
       row.appendChild(b);
     };
-    mk('Keep', 'rounded-md border border-ok/40 bg-ok-dim '
-      + 'px-1.5 py-0.5 text-ok hover:bg-ok/20', 'keep');
-    mk('Revert', 'rounded-md border border-danger/40 bg-danger-dim '
-      + 'px-1.5 py-0.5 text-danger hover:bg-danger/20', 'revert');
+    mk('Keep', 'rounded-sm border border-ok/40 bg-ok-dim '
+      + 'px-1.5 py-0.5 font-mono text-[10.5px] text-ok hover:bg-ok/20', 'keep');
+    mk('Revert', 'rounded-sm border border-danger/40 bg-danger-dim '
+      + 'px-1.5 py-0.5 font-mono text-[10.5px] text-danger hover:bg-danger/20', 'revert');
     const cb = document.createElement('button');
     cb.type = 'button';
     cb.textContent = note ? 'Edit note' : 'Comment';
-    cb.className = 'rounded-md border border-glass-border px-1.5 py-0.5 text-zinc-300 hover:bg-white/5';
+    cb.className = 'rounded-sm border border-glass-border px-1.5 py-0.5 font-mono text-[10.5px] text-zinc-300 hover:bg-white/5';
     cb.setAttribute('aria-label', `Comment on hunk ${i + 1} of ${count} in ${path}`);
     cb.addEventListener('mousedown', (e) => e.stopPropagation());
     cb.addEventListener('click', (e) => {
@@ -212,7 +201,7 @@ export default function ReviewEditor({
     const hs = stateRef.current.hunks;
     const lines = model.getLinesContent();
     const want = hs.map((h, i) => {
-      const found = anchorLine(lines, h);
+      const found = anchorLine(lines, h, hs);
       const at = found > 0 ? found
         : Math.max(1, Math.min(lines.length, h.new_start + h.new_lines - 1));
       return { h, i, at };
@@ -249,7 +238,7 @@ export default function ReviewEditor({
     if (!ed || !hs.length) return;
     const wrapped = ((index % hs.length) + hs.length) % hs.length;
     const lines = model ? model.getLinesContent() : [];
-    const anchor = anchorLine(lines, hs[wrapped]);
+    const anchor = anchorLine(lines, hs[wrapped], hs);
     const at = anchor > 0 ? Math.max(1, hs[wrapped].new_start) : 1;
     active.current = wrapped;
     setShown(wrapped);
@@ -287,7 +276,7 @@ export default function ReviewEditor({
       lineNumbersMinChars: 4,
       scrollBeyondLastLine: false,
       ariaLabel,
-      fontFamily: '"JetBrains Mono", "Fira Code", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace',
+      fontFamily: '"Inter Variable", "Inter", ui-sans-serif, system-ui, sans-serif',
       fontSize: 12.5,
       lineHeight: 20,
       padding: { top: 8, bottom: 40 },
@@ -368,23 +357,23 @@ export default function ReviewEditor({
   return (
     <div className="relative min-h-0 flex-1">
       <div ref={host} data-editor-host="" className="absolute inset-0" />
-      <div className="absolute right-4 top-1 z-10 flex items-center gap-1.5 rounded-md border border-glass-border bg-surface-1/90 px-1.5 py-0.5">
+      <div className="absolute right-4 top-1 z-10 flex items-center gap-1 rounded-sm border border-glass-border bg-surface-1/90 px-1.5 py-0.5">
         <button type="button"
-                className="text-zinc-muted hover:text-zinc-100"
+                className="text-zinc-muted hover:text-zinc-200 transition-colors duration-150"
                 aria-label="Previous hunk (Shift+F8)"
                 title="Previous hunk (Shift+F8)"
-                onClick={() => goTo(active.current - 1)}><ChevronUp size={12} /></button>
-        <span className="min-w-[3.5rem] text-center text-[11px] text-zinc-muted">
+                onClick={() => goTo(active.current - 1)}><ChevronUp size={10} /></button>
+        <span className="min-w-[3.5rem] text-center font-mono text-[10px] ide-dim">
           {total ? `hunk ${Math.min(shown + 1, total)} of ${total}` : 'no hunks'}
         </span>
         <button type="button"
-                className="text-zinc-muted hover:text-zinc-100"
+                className="text-zinc-muted hover:text-zinc-200 transition-colors duration-150"
                 aria-label="Next hunk (F8)"
                 title="Next hunk (F8)"
-                onClick={() => goTo(active.current + 1)}><ChevronDown size={12} /></button>
+                onClick={() => goTo(active.current + 1)}><ChevronDown size={10} /></button>
       </div>
       {conflict && (
-        <div className="absolute bottom-0 left-0 right-0 z-10 border-t border-warn/30 bg-warn-dim px-3 py-1.5 text-[11px] text-warn">
+        <div className="absolute bottom-0 left-0 right-0 z-10 border-t border-warn/30 bg-warn-dim px-3 py-1 font-mono text-[11px] text-warn leading-snug">
           {conflict}
         </div>
       )}

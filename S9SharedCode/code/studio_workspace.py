@@ -27,6 +27,7 @@ import json
 import os
 import re
 import time
+import uuid
 from pathlib import Path
 
 MAX_ROOTS = 8
@@ -127,7 +128,8 @@ def sessions() -> list[dict]:
 
 def _sessions_write(rows: list[dict]) -> None:
     path = _sessions_file()
-    tmp = path.with_suffix(f".{os.getpid()}.tmp")
+    # Unique per call: route handlers run in threads and must not share a tmp.
+    tmp = path.with_suffix(f".{os.getpid()}-{uuid.uuid4().hex[:8]}.tmp")
     tmp.write_text(json.dumps({"sessions": rows, "updated": time.time()},
                               indent=2), encoding="utf-8")
     os.replace(tmp, path)
@@ -313,7 +315,7 @@ def save(sid: str, roots: list[dict], label: str = "") -> dict:
     data = {"sid": sid, "roots": roots, "label": (label or "")[:120],
             "created": prior.get("created") or now, "updated": now}
     path = _roots_path(sid)
-    tmp = path.with_suffix(f".{os.getpid()}.tmp")
+    tmp = path.with_suffix(f".{os.getpid()}-{uuid.uuid4().hex[:8]}.tmp")
     tmp.write_text(json.dumps(data, indent=2), encoding="utf-8")
     os.replace(tmp, path)
     # The index is written from here rather than from each route so that a

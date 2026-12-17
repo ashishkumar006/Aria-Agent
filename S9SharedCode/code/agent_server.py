@@ -33,6 +33,9 @@ import threading
 import time as _time
 import datetime as _dt
 from pathlib import Path, PurePosixPath
+from typing import Any
+
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 # Stdio is UTF-8, unconditionally (same fix as the gateway and MCP server:
 # request logging prints user-influenced content, and cp1252 crashes on the
 # first non-ASCII character).
@@ -3482,9 +3485,13 @@ async def apps_a2ui(app_id: str):
     try:
         return _a2.validated_surface(app)
     except Exception as e:
-        # A builder bug must not 500 the board; say what it was.
+        # A builder bug must not 500 the board; say what it was. Catalog
+        # rejections also carry the shared {path, component, reason} fields.
+        import a2ui_catalog as _cat
+        detail = _cat.error_detail(e)
         return JSONResponse(status_code=502, content={
-            "error": f"a2ui surface failed: {type(e).__name__}: {e}"[:200]})
+            "error": f"a2ui surface failed: {type(e).__name__}: {e}"[:200],
+            **detail})
 async def _apps_refresh_events(app_id: str):
     """The refresh event sequence, as AG-UI events.
     Split from the route so it can be driven directly in a test: going through
@@ -5398,9 +5405,11 @@ async def a2ui_validate(req: Request):
     except _cat.CatalogError as e:
         # 422, not 400: the request was well-formed JSON, it was the content
         # that is not a valid surface. The distinction matters to a client
-        # deciding whether to retry or give up.
+        # deciding whether to retry or give up. The {path, component, reason}
+        # fields are the same vocabulary every other surface boundary uses.
+        fields = _cat.error_detail(e)
         return JSONResponse(status_code=422, content={
-            "ok": False, "error": str(e)})
+            "ok": False, "error": str(e), **fields, "fields": fields})
     import a2ui_surfaces as _sf
     return {"ok": True, "surface": surface,
             "messages": _sf.surface_messages(surface),
@@ -5455,8 +5464,11 @@ async def a2ui_generate(req: Request):
         return JSONResponse(status_code=504, content={
             "ok": False, "error": "surface generation timed out"})
     except _sf.GenerationRejected as e:
+        fields = getattr(e, "fields", None) or {
+            "path": None, "component": None, "reason": e.detail or str(e)}
         return JSONResponse(status_code=422, content={
-            "ok": False, "error": str(e), "detail": e.detail})
+            "ok": False, "error": str(e), "detail": e.detail,
+            **fields, "fields": fields})
     except Exception as e:
         return JSONResponse(status_code=502, content={
             "ok": False, "error": f"generation failed: {type(e).__name__}: {e}"})
@@ -6703,18 +6715,50 @@ def _code_approved_has(session: str, sig: str) -> bool:
         return sig in (_CODE_APPROVED.get(session) or [])
 
 
-def _code_perm_put(pid: str, *, sig: str = "", session: str = "") -> dict:
+def _code_perm_put(pid: str, *, sig: str = "", session: str = "",
+                   run: str = "", frame: dict | None = None) -> dict:
+    # `frame` is the exact permission payload the SSE stream sent (id, tool,
+    # path, summary, diff, rememberable) plus this run's id. The transcript
+    # carries it too, but a reload folds it into a dead tool row; the live
+    # registry is what lets a reattached panel REBUILD the approval card and
+    # answer it. Without it the parked entry is invisible to every tab but
+    # the one that happened to be open when it was asked.
     entry = {"event": asyncio.Event(), "decision": None, "at": _time.time(),
-             "sig": sig, "session": session}
+             "sig": sig, "session": session, "run": run,
+             "frame": dict(frame or {})}
     with _CODE_PERM_LOCK:
         if len(_CODE_PERM) >= _CODE_PERM_MAX:
-            # Drop the oldest unresolved entry. Its waiter never resolves, so
-            # that one call fails closed at the wait timeout rather than
-            # holding the run open forever.
+            # Drop the oldest unresolved entry — and WAKE its waiter. Its
+            # decision stays None, so that one call fails closed immediately
+            # instead of holding its run open for the full wait timeout
+            # behind a card nobody can answer any more.
             oldest = min(_CODE_PERM, key=lambda k: _CODE_PERM[k]["at"])
-            _CODE_PERM.pop(oldest, None)
+            evicted = _CODE_PERM.pop(oldest, None)
+            if evicted is not None:
+                try:
+                    evicted["event"].set()
+                except Exception:
+                    pass
         _CODE_PERM[pid] = entry
     return entry
+
+
+def _code_perm_pending(sid: str = "") -> dict | None:
+    """The frame of the newest approval still parked for `sid`, or None.
+
+    Session-scoped on purpose: an approval minted for one session must never
+    be reconstructable (let alone answerable) from another session's panel.
+    Entries with no session (the legacy /code page) belong to no studio
+    session and never match."""
+    if not sid:
+        return None
+    with _CODE_PERM_LOCK:
+        parked = [e for e in _CODE_PERM.values()
+                  if e.get("session") == sid and e.get("frame")]
+    if not parked:
+        return None
+    newest = max(parked, key=lambda e: e.get("at") or 0)
+    return dict(newest["frame"])
 
 
 def _code_perm_resolve(pid: str, approve: bool,
@@ -7964,6 +8008,80 @@ async def studio_pick_folder():
     return {"path": path}
 
 
+@app.post("/api/studio/pick-file")
+async def studio_pick_file(sid: str = ""):
+    """Open the OS file picker, copy the pick into the session's first root
+    under `.studio-attachments/`, and return its session-relative path.
+
+    Copying (rather than referencing the absolute path) keeps every later
+    path resolution inside the session vocabulary: the copied file is
+    attachable like any workspace file, and nothing outside the roots is
+    ever handed to the agent. No input is taken; the dialog blocks like
+    pick-folder (300s cap → cancelled).
+    """
+    import asyncio
+    import shutil as _shutil
+    script = (
+        "Add-Type -AssemblyName System.Windows.Forms | Out-Null;"
+        "[System.Windows.Forms.Application]::EnableVisualStyles() | Out-Null;"
+        "$owner = New-Object System.Windows.Forms.Form;"
+        "$owner.TopMost = $true;"
+        "$owner.ShowInTaskbar = $false;"
+        "$owner.Opacity = 0;"
+        "$owner.Show();"
+        "$d = New-Object System.Windows.Forms.OpenFileDialog;"
+        "$d.Title = 'Attach a file to this Aria session';"
+        "$d.Filter = 'All files (*.*)|*.*';"
+        "$d.Multiselect = $false;"
+        "$result = $d.ShowDialog($owner);"
+        "$owner.Close();"
+        "if ($result -eq [System.Windows.Forms.DialogResult]::OK)"
+        " { [Console]::Out.Write($d.FileName) }"
+    )
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            "powershell", "-NoProfile", "-NonInteractive", "-Command", script,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE)
+    except FileNotFoundError:
+        return JSONResponse(status_code=501, content={
+            "error": "the OS file picker is not available on this platform"})
+    try:
+        out, _err = await asyncio.wait_for(proc.communicate(), timeout=300)
+    except asyncio.TimeoutError:
+        try:
+            proc.kill()
+        except Exception:
+            pass
+        return JSONResponse(status_code=504, content={
+            "error": "the file picker was open for over 5 minutes — cancelled"})
+    picked = out.decode("utf-8", "replace").strip()
+    if not picked:
+        return {"cancelled": True}
+    _studio_bind(sid)
+    root = _code_agent_root()
+    if root is None or not Path(root).is_dir():
+        return JSONResponse(status_code=409, content={
+            "error": "open a folder in this session first, then attach files"})
+    src = Path(picked)
+    if not src.is_file():
+        return JSONResponse(status_code=400, content={
+            "error": "the picked path is not a file"})
+    dest_dir = Path(root) / ".studio-attachments"
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    dest = dest_dir / src.name
+    n = 1
+    while dest.exists():
+        dest = dest_dir / f"{src.stem}-{n}{src.suffix}"
+        n += 1
+    try:
+        _shutil.copy2(src, dest)
+    except OSError as e:
+        return JSONResponse(status_code=400, content={
+            "error": f"could not copy the picked file into the workspace: {e}"})
+    return {"rel": f".studio-attachments/{dest.name}", "name": dest.name}
+
+
 @app.get("/api/studio/sessions")
 async def studio_sessions(sid: str = ""):
     """Every studio session the index knows, newest first, with this one marked.
@@ -8131,6 +8249,22 @@ async def studio_run_cost(run_id: str, sid: str = ""):
             "cache_creates": sum(int(v.get("cache_creates") or 0) for v in bd.values()),
             "calls": sum(int(v.get("calls") or 0) for v in bd.values()),
             "by_agent": bd}
+
+
+@app.get("/api/studio/pending-permission")
+async def studio_pending_permission(sid: str = ""):
+    """The approval this session is parked on RIGHT NOW, or null.
+
+    The card used to be component-local state fed by one tab's SSE stream:
+    reload the tab (or open a second one) and the run sat `waiting` in the
+    registry with no way to answer it — the permission frame folded into a
+    dead tool row on replay and the write timed out fail-closed 300s later.
+    The registry entry still carries the exact frame that was sent, so a
+    reattached panel rebuilds the same card from here and answers through
+    the same `/api/code/permission/{id}` verb. Session-scoped: another
+    session's parked write is never offered."""
+    sid = _studio_bind(sid)
+    return {"sid": sid, "pending": _code_perm_pending(sid)}
 
 
 @app.post("/api/studio/run/stop")
@@ -8688,7 +8822,13 @@ async def studio_replace(req: Request):
                 sid, turn, client, current, True, str(abs_path),
                 name=f"before replacing {f['count']} occurrence(s)")
             try:
-                abs_path.write_bytes(f["after"])
+                # Tmp + os.replace, like the review writers: a direct
+                # write_bytes truncates first, so a crash mid-replace left
+                # a half file that no checkpoint could be blamed for.
+                _tmp = abs_path.with_name(
+                    f".{abs_path.name}.aria-replace-{_uuid.uuid4().hex[:8]}")
+                _tmp.write_bytes(f["after"])
+                os.replace(_tmp, abs_path)
                 turned.append({"path": client, "count": f["count"]})
             except OSError as e:
                 stale.append(f"{client} could not be written ({e})")
@@ -10017,6 +10157,72 @@ async def studio_checkpoint_restore(req: Request):
     return got
 
 
+class CodeAgentRequest(BaseModel):
+    """`/api/code/agent` body, as a Pydantic model.
+
+    The coercions in the validators preserve the handler's historical
+    raw-dict semantics exactly (non-strings filtered, flags count only when
+    literally True, effort/model stripped) — validation failures surface
+    through the same {"error": ...} responses the raw parsing produced,
+    just with the shape declared in one organised place.
+    """
+    model_config = ConfigDict(extra="allow")
+
+    question: str = ""
+    path: str = ""
+    text: str = ""
+    history: list = Field(default_factory=list)
+    paths: list[str] = Field(default_factory=list)
+    tabs: list[str] = Field(default_factory=list)
+    diagnostics: list[dict] = Field(default_factory=list)
+    browser_page: dict | None = None
+    model: str = ""
+    max_hops: Any = None
+    max_tokens: Any = None
+    read_only: bool = False
+    auto_approve: bool = False
+    auto_approve_exec: bool = False
+    effort: str = ""
+    session: str = ""
+    sid: str = ""
+
+    @field_validator("question", "path", "model", "effort", "session", "sid",
+                     mode="before")
+    @classmethod
+    def _as_str(cls, v):
+        return "" if v is None else str(v)
+
+    @field_validator("text", mode="before")
+    @classmethod
+    def _as_text(cls, v):
+        return v if isinstance(v, str) else ""
+
+    @field_validator("paths", "tabs", mode="before")
+    @classmethod
+    def _as_str_list(cls, v):
+        return [x for x in v if isinstance(x, str)] if isinstance(v, list) else []
+
+    @field_validator("diagnostics", mode="before")
+    @classmethod
+    def _as_dict_list(cls, v):
+        return [x for x in v if isinstance(x, dict)] if isinstance(v, list) else []
+
+    @field_validator("history", mode="before")
+    @classmethod
+    def _as_list(cls, v):
+        return v if isinstance(v, list) else []
+
+    @field_validator("browser_page", mode="before")
+    @classmethod
+    def _as_browser(cls, v):
+        return v if isinstance(v, dict) else None
+
+    @field_validator("read_only", "auto_approve", "auto_approve_exec", mode="before")
+    @classmethod
+    def _as_true_only(cls, v):
+        return v is True
+
+
 @app.post("/api/code/agent")
 
 async def code_agent(req: Request):
@@ -10053,7 +10259,12 @@ async def code_agent(req: Request):
     if not isinstance(body, dict):
         return JSONResponse(status_code=400,
                             content={"error": "body must be a JSON object"})
-    question = str(body.get("question") or "").strip()
+    try:
+        parsed = CodeAgentRequest(**body)
+    except ValidationError as e:
+        return JSONResponse(status_code=400, content={
+            "error": str(e.errors()[0].get("msg") or "invalid request body")})
+    question = parsed.question.strip()
     if not question:
         return JSONResponse(status_code=400,
                             content={"error": "question is required"})
@@ -10063,26 +10274,31 @@ async def code_agent(req: Request):
     # Which folders this run may touch is decided here, once, before the tool
     # loop starts — see _studio_bind_body for what happens when it is not.
     _studio_bind_body(body)
-    cursor = str(body.get("path") or "").strip()
-    buffer_text = body.get("text")
-    if not isinstance(buffer_text, str):
-        buffer_text = ""
+    cursor = parsed.path.strip()
+    buffer_text = parsed.text
     if len(buffer_text.encode("utf-8", "replace")) > _CODE_MAX_BYTES:
         return JSONResponse(status_code=413, content={
             "error": f"buffer is over the {_CODE_MAX_BYTES} byte limit"})
-    attached = [str(p) for p in (body.get("paths") or [])
-                if isinstance(p, str)][:6]
-    wanted_model = str(body.get("model") or "").strip()
+    attached = parsed.paths[:6]
+    wanted_model = parsed.model.strip()
     if wanted_model:
         if len(wanted_model) > 160 or not _MODEL_ID_RE.match(wanted_model):
             return JSONResponse(status_code=400, content={
                 "error": "model must look like vendor/name"})
-    read_only = body.get("read_only") is True
-    auto_approve = body.get("auto_approve") is True
-    auto_approve_exec = body.get("auto_approve_exec") is True
+    read_only = parsed.read_only
+    # Thinking effort (the per-model vocabulary), forwarded to the gateway when
+    # the selected model supports reasoning; anything else is ignored, so
+    # an unset effort preserves the gateway's own defaults exactly.
+    _effort_raw = parsed.effort.strip().lower()
+    # The full per-model vocabulary the gateway roster offers (opencode
+    # reasoning_options), not just low/medium/high.
+    effort = _effort_raw if _effort_raw in (
+        "minimal", "low", "medium", "high", "xhigh", "max", "none") else None
+    auto_approve = parsed.auto_approve
+    auto_approve_exec = parsed.auto_approve_exec
     # The console's agent-session id. It scopes "always allow this command for
     # this session" so a standing approval cannot leak into another session.
-    code_session = str(body.get("session") or "")[:80]
+    code_session = parsed.session[:80]
     # One id for this run, so every snapshot it takes lands in the same
     # checkpoint ("before task N"). A turn, not a session: sessions persist and
     # a checkpoint has to name one unit of work the user can undo.
@@ -10110,23 +10326,19 @@ async def code_agent(req: Request):
         except Exception:
             pass
         return _sse(kind, **payload)
-    tabs = [str(t)[:300] for t in (body.get("tabs") or [])
-            if isinstance(t, str)][:10]
-    diagnostics = [d for d in (body.get("diagnostics") or [])
-                   if isinstance(d, dict)][:12]
+    tabs = [t[:300] for t in parsed.tabs][:10]
+    diagnostics = parsed.diagnostics[:12]
     # `@browser` — the page the session's browser is on, handed over as
     # context. It is a real object in the studio now, so a person should be
     # able to point the agent at it the way they point it at a file, and the
     # agent should get the URL and the text rather than a description of one.
-    browser_page = body.get("browser_page")
-    if not isinstance(browser_page, dict):
-        browser_page = None
+    browser_page = parsed.browser_page
     # The loop's ceiling. Default is now no ceiling (the coding agent runs
     # until the work is done or the user stops it); an explicit positive value
     # from the caller is honoured, and an explicit 0 means the same as today's
     # default. A run can always be stopped from the panel, and the transcript
     # says which hop it stopped on.
-    raw_hops = body.get("max_hops")
+    raw_hops = parsed.max_hops
     try:
         max_hops = (int(raw_hops) if raw_hops is not None
                     else _CODE_AGENT_MAX_HOPS)
@@ -10144,6 +10356,7 @@ async def code_agent(req: Request):
         # be a second, drifting copy of a number the server already owns.
         yield _rec_sse("started", run=code_run_id, sid=code_sid,
                        turn=code_turn, mode="ask" if read_only else "agent",
+                       effort=effort or "",
                        max_hops=max_hops,
                        max_context_chars=_CODE_AGENT_CONTEXT_CHARS,
                        gateway_session=f"code-run-{code_run_id}")
@@ -10188,20 +10401,25 @@ async def code_agent(req: Request):
             if p is None or not p.exists():
                 unresolved_mentions.append(rel)
                 continue
-            context_rel_paths.append(_code_agent_rel(rel))
             try:
                 if p.is_dir():
                     names = sorted(q.name for q in p.iterdir())[:200]
+                    context_rel_paths.append(_code_agent_rel(rel))
                     head.append(
                         f"MENTIONED FOLDER: {_code_agent_rel(rel)} "
                         f"({len(names)} of more entries shown)\n"
                         + "\n".join(names))
                     continue
                 if p.stat().st_size > _CODE_MAX_BYTES:
+                    # Not seeded into context_rel_paths: the model was
+                    # never shown this file, so it must not count as read
+                    # for the read-before-write guard (the early append
+                    # used to do exactly that).
                     unresolved_mentions.append(f"{rel} (larger than the "
                                                f"{_CODE_MAX_BYTES}-byte "
                                                "context limit)")
                     continue
+                context_rel_paths.append(_code_agent_rel(rel))
                 head.append(f"ATTACHED: {_code_agent_rel(rel)}\n"
                             + p.read_text(encoding="utf-8",
                                            errors="replace")[:_CODE_AGENT_BUFFER_CHARS])
@@ -10354,7 +10572,7 @@ async def code_agent(req: Request):
             HEAD=("\nWHAT YOU ALREADY HAVE:\n" + "\n\n".join(head)) if head else "",
             WORKSPACE_BRIEF=("\n\nWORKSPACE BRIEF:\n" + _brief) if _brief else "",
         )
-        prior = body.get("history")
+        prior = parsed.history
         messages: list[dict] = [{"role": "system", "content": system}]
         if isinstance(prior, list) and prior:
             for m in prior[-(_CODE_ASK_HISTORY_TURNS * 2):]:
@@ -10440,16 +10658,20 @@ async def code_agent(req: Request):
                                   "standing": True})
                     return True
                 pid = f"pe-{_uuid.uuid4().hex[:10]}"
-                entry = _code_perm_put(pid, sig=sig, session=code_session)
                 if name == "run_command":
                     summary = "run " + str(a.get("command") or "").strip()[:300]
                 else:
                     summary = (f"run project checks in "
                                f"{cli or a.get('path') or '.'}")
-                q.put_nowait({"type": "permission", "id": pid, "tool": name,
-                              "args": a, "path": "",
-                              "summary": summary, "diff": "",
-                              "rememberable": bool(code_session)})
+                _frame = {"type": "permission", "id": pid, "tool": name,
+                          "args": a, "path": "",
+                          "summary": summary, "diff": "",
+                          "rememberable": bool(code_session),
+                          "run": code_run_id}
+                entry = _code_perm_put(pid, sig=sig,
+                                       session=code_sid or code_session,
+                                       run=code_run_id, frame=_frame)
+                q.put_nowait(_frame)
                 # "waiting for approval" is a state the session list and the
                 # status bar both need: a run parked here is not working, and
                 # a panel that cannot tell the two apart looks hung.
@@ -10484,10 +10706,14 @@ async def code_agent(req: Request):
                     pending_reviews.setdefault((name, cli), []).append(token)
                 return True
             pid = f"pe-{_uuid.uuid4().hex[:10]}"
-            entry = _code_perm_put(pid)
-            q.put_nowait({"type": "permission", "id": pid, "tool": name,
-                          "args": a, "path": cli,
-                          "summary": summary, "diff": diff})
+            _frame = {"type": "permission", "id": pid, "tool": name,
+                      "args": a, "path": cli,
+                      "summary": summary, "diff": diff,
+                      "run": code_run_id}
+            entry = _code_perm_put(pid, sig=_code_sig(name, a),
+                                   session=code_sid or code_session,
+                                   run=code_run_id, frame=_frame)
+            q.put_nowait(_frame)
             _runs.mark_waiting(code_run_id, True)
             got = False
             try:
@@ -10639,8 +10865,9 @@ async def code_agent(req: Request):
                     # model going silent, not like a cap — the gateway clamps
                     # to the provider's window anyway, so asking generously
                     # is free and long answers don't get cut in half.
-                    max_tokens=int(body.get("max_tokens") or 8192),
+                    max_tokens=int(parsed.max_tokens or 8192),
                     temperature=0.2,
+                    reasoning=effort,
                     sandbox_root=str(_code_agent_root()),
                     # The rest of the session's folders, so a studio session
                     # holding two projects does not confine the human's routes
@@ -10811,6 +11038,7 @@ async def code_agent(req: Request):
                 # check. Parse before clipping — a truncated JSON body cannot be
                 # parsed and must not be read as "probably fine".
                 says_failed = False
+                display: dict = {}
                 head = raw_result.lstrip()
                 if head.startswith("{"):
                     try:
@@ -10819,12 +11047,30 @@ async def code_agent(req: Request):
                         parsed = None
                     if isinstance(parsed, dict) and parsed.get("ok") is False:
                         says_failed = True
+                    # The panel shows the OUTPUT, not the transport schema:
+                    # a file read becomes its code, a shell run becomes its
+                    # stdout/stderr. Extracted here, from the untruncated
+                    # result, because `text[:1500]` below cannot be parsed
+                    # back and the panel must never render raw result JSON
+                    # as if it were the tool's answer.
+                    if isinstance(parsed, dict):
+                        if isinstance(parsed.get("content"), str) and parsed["content"]:
+                            display["code"] = parsed["content"][:12000]
+                        if "stdout" in parsed or "stderr" in parsed:
+                            _out = str(parsed.get("stdout") or "")
+                            _err = str(parsed.get("stderr") or "")
+                            _combined = _out + (("\n" + _err) if _err and _out else _err)
+                            if _combined:
+                                display["output"] = _combined[:12000]
+                            if isinstance(parsed.get("exit_code"), int):
+                                display["exit_code"] = parsed["exit_code"]
                 ok = not raw_error and not says_failed
                 return _sse("tool_result", name=str(ev.get("name") or ""),
                             ok=ok,
                             id=str(ev.get("id") or ""),
                             result=text[:1500],
-                            detail=text[:1500])
+                            detail=text[:1500],
+                            **display)
             if kind == "context":
                 return _sse("context", chars=int(ev.get("chars") or 0),
                             cap=int(ev.get("cap") or 0))
@@ -14201,23 +14447,22 @@ def _research_depth_note(depth: str) -> str:
 def _parts_run_note() -> str:
     """Planner-only guidance for a Parts run.
 
-    Parts work is deterministic geometry, not web research. The planner must
-    choose the section skills that own the mesh tools; a researcher node would
-    burn minutes fetching pages that cannot change a triangle. The note is
-    planner-only because USER_QUERY already carries the part brief and the
-    worker prompts must stay grounded in that brief, not in operator prose.
+    The mesh section skills were removed from the registry (dormant; the
+    Parts section may return later), so this note's job is now negative:
+    keep the planner from emitting part_* nodes — or substituting web
+    research that cannot change a triangle — and have it say so plainly.
+    The note is planner-only because USER_QUERY already carries the part
+    brief and the worker prompts must stay grounded in that brief, not in
+    operator prose.
     """
     return (
-        "RUN PARAMETERS - section: PARTS. This is a mesh-engineering run, not "
-        "a web research run. Use `part_analyst` for read-only inspection, "
-        "`part_engineer` for repair/optimise/loop work, and `part_blender` for "
-        "real Blender operators, boolean/remesh/UV/material/render work; "
-        "`critic` verifies a result and `formatter` is terminal. Do NOT plan researcher, author, "
-        "deck, browser or action nodes unless the user explicitly asks for "
-        "external data or a document. Prefer the smallest graph: one analysis "
-        "node, or one analysis -> engineer -> critic chain. Every mutation must "
-        "be measured before and after and must name the version it created. "
-        "Never invent metrics, version ids or file paths; call the tools.")
+        "RUN PARAMETERS - section: PARTS. The mesh skills (part_analyst, "
+        "part_engineer, part_blender) are currently REMOVED from the "
+        "registry, so no mesh analysis or repair can run in this run. Do "
+        "not plan those skills or any researcher/author/deck/browser/action "
+        "nodes as a substitute. Plan a single `formatter` node whose answer "
+        "states plainly that part analysis is unavailable right now. "
+        "Never invent metrics, version ids or file paths.")
 
 
 def _authoring_run_note(query: str) -> str:
@@ -14281,13 +14526,12 @@ def _authoring_run_note(query: str) -> str:
 def _app_run_note() -> str:
     """Planner-only guidance for an Apps run."""
     return (
-        "RUN PARAMETERS - section: APPS. This is an app-building run. Use "
-        "`app_worker` to build or change an A2UI app, `critic` to validate the "
-        "surface and `formatter` to report what changed. Do NOT plan "
-        "researcher, author, deck or browser nodes unless the user explicitly "
-        "asks for external data. The app_worker tool owns the builder call and "
-        "the persistence step; do not invent component names outside the "
-        "catalog.")
+        "RUN PARAMETERS - section: APPS. The app skills (app_worker, "
+        "app_builder) are currently REMOVED from the registry, so no app "
+        "can be built or changed in this run. Do not plan those skills or "
+        "researcher/author/deck/browser nodes as a substitute. Plan a "
+        "single `formatter` node whose answer states plainly that app "
+        "building is unavailable right now.")
 
 
 def _authoring_brief(brief: str, fmt: str) -> str:

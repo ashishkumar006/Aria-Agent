@@ -427,10 +427,12 @@ def _outcome_brief(text: str) -> str:
             bits.append(f"truncated, continue at offset={nxt}")
         elif end:
             bits.append(f"truncated at line {end}")
-    for k in ("line_count", "count", "n_hits"):
-        v = d.get(k)
-        if isinstance(v, int):
-            bits.append(f"{k}={v}")
+    # line_count/count deliberately NOT echoed: the ledger rides back into
+    # the model's context every hop, and bare magnitudes there taught it to
+    # recite file sizes and line counts in its visible narration. A zero-hit
+    # search is kept — that one changes what the model does next.
+    if d.get("n_hits") == 0:
+        bits.append("n_hits=0")
     return ", ".join(bits)[:90]
 
 
@@ -1515,7 +1517,7 @@ def _context_node_affinity():
 
 async def _stream_wrap_up(*, messages, agent, session_id, provider_pin,
                           model=None, route_affinity=None,
-                          max_tokens=2048, temperature=0.3,
+                          max_tokens=2048, temperature=0.3, reasoning=None,
                           on_event=None) -> dict:
     """One final, tool-less pass at the model — the honest end of a turn that
     was looping a call it had already completed.
@@ -1533,7 +1535,7 @@ async def _stream_wrap_up(*, messages, agent, session_id, provider_pin,
             tools=None,
             agent=agent, session=session_id,
             provider=provider_pin, model=model,
-            route_affinity=route_affinity,
+            route_affinity=route_affinity, reasoning=reasoning,
             max_tokens=max_tokens, temperature=temperature):
         kind = ev.get("type")
         if kind == "text":
@@ -1564,6 +1566,7 @@ async def run_with_tools(*, prompt: str = "", tools_payload: list[dict],
                          max_hops: int = MAX_TOOL_HOPS,
                          max_tokens: int = 2048,
                          temperature: float = 0.3,
+                         reasoning: str | None = None,
                          messages: list[dict] | None = None,
                          route_affinity: str | None = None,
                          cache_system: bool | None = None,
@@ -1709,6 +1712,7 @@ async def run_with_tools(*, prompt: str = "", tools_payload: list[dict],
                         agent=agent, session_id=session_id,
                         provider_pin=provider_pin, model=model,
                         max_tokens=max_tokens, temperature=temperature,
+                        reasoning=reasoning,
                         route_affinity=route_affinity,
                         cache_system=cache_system)
 
@@ -1742,6 +1746,7 @@ async def run_with_tools(*, prompt: str = "", tools_payload: list[dict],
                             messages=messages, tools=tools_payload,
                             agent=agent, session=session_id,
                             provider=provider_pin, model=model,
+                            reasoning=reasoning,
                             max_tokens=max_tokens, temperature=temperature,
                             route_affinity=route_affinity):
                         kind = ev.get("type")
@@ -1809,7 +1814,7 @@ async def run_with_tools(*, prompt: str = "", tools_payload: list[dict],
                             + [instruction],
                             agent=agent, session_id=session_id,
                             provider_pin=provider_pin, model=model,
-                            route_affinity=route_affinity,
+                            route_affinity=route_affinity, reasoning=reasoning,
                             max_tokens=max_tokens, temperature=temperature,
                             on_event=on_event)
                         loop_result = dict(loop_result)
@@ -1862,7 +1867,7 @@ async def run_with_tools(*, prompt: str = "", tools_payload: list[dict],
 
 
 async def _gateway_chat(*, messages, tools, agent, session_id, provider_pin,
-                        model=None, max_tokens, temperature,
+                        model=None, max_tokens, temperature, reasoning=None,
                         route_affinity=None, cache_system=None) -> dict:
     import asyncio as _a
     # Every hop of one node carries the same `route_affinity`, so the gateway
@@ -1876,6 +1881,8 @@ async def _gateway_chat(*, messages, tools, agent, session_id, provider_pin,
                agent=agent, session=session_id, provider=provider_pin,
                model=model, max_tokens=max_tokens, temperature=temperature,
                route_affinity=route_affinity)
+    if reasoning:
+        _kw["reasoning"] = reasoning
     if cache_system:
         _kw["cache_system"] = True
 

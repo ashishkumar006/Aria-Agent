@@ -4,7 +4,7 @@ import {
 import { createPortal } from 'react-dom';
 import { useNavigate } from 'react-router-dom';
 import {
-  Plus, RefreshCw, Send, Download, Eye, X, Loader2, FileText, Table2, Presentation,
+  Plus, RefreshCw, Search, Send, Download, Eye, X, Loader2, FileText, Table2, Presentation,
   Paperclip, Clock, Mic, MicOff, Volume2, VolumeX, Square,
   Image as ImageIcon,
 } from 'lucide-react';
@@ -21,7 +21,7 @@ const UPLOAD_ACCEPT =
   '.pdf,.docx,.md,.markdown,.txt,.text,.log,.html,.htm,.csv,.tsv,.xlsx,.xlsm,.pptx';
 import { renderMarkdown } from '../components/markdown';
 import {
-  api, ago, CONF, headers, type ChatThread, type DocFolder, type DocPreview,
+  api, CONF, headers, type ChatThread, type DocFolder, type DocPreview,
   type StreamFile, type A2uiSurface, type VoiceOption, type VoiceStatus,
 } from '../api';
 import { flattenFolders } from '../lib/folders';
@@ -667,6 +667,9 @@ export default function Chat() {
   const [loaded, setLoaded] = useState(false);
   const [loadError, setLoadError] = useState('');
   const [filter, setFilter] = useState('');
+  /* Chat search lives in a centred popup (magnifier in the Threads header),
+     not an always-on filter box in the rail. */
+  const [searchOpen, setSearchOpen] = useState(false);
   /* Which conversation is open. PERSISTED, because this is component state
      and the view unmounts on navigation: `cid` was plain useState(''), so
      clicking into another section reset it and the transcript came back empty
@@ -731,9 +734,6 @@ export default function Chat() {
      stop. This flag names that window honestly. */
   const [stopping, setStopping] = useState(false);
   const stoppingRef = useRef(false);
-  // Thread id currently being deleted, so the control can disable itself and
-  // a rapid second click cannot fire a second DELETE.
-  const [dropping, setDropping] = useState('');
   /* Per-conversation document access. On by default; turning it off means no
      uploaded document may contribute to this conversation's answers. */
   const [useDocs, setUseDocs] = useState(true);
@@ -907,7 +907,6 @@ export default function Chat() {
   const modeRef = useRef<ChatMode>(mode);
   useEffect(() => { modeRef.current = mode; }, [mode]);
   const mountedRef = useRef(true);
-  const [nowS, setNowS] = useState(Date.now() / 1000);
   /* How long the current turn has been waiting. The status pill used to say a
      flat "thinking…", which is indistinguishable from a hang during the 10-15
      seconds a cold model can take before its first token. */
@@ -1324,13 +1323,12 @@ export default function Chat() {
     return () => { alive = false; };
   }, [artKey]);
 
-  /* "5m ago" was frozen between renders because nothing re-rendered on a
-     timer, and a thread created in another tab never appeared. */
+  /* The slow poll keeps the thread list fresh (a thread created in another
+     tab appears without a manual refresh). */
   useEffect(() => {
     if (!active) return;
     const t = setInterval(() => {
       if (!mountedRef.current) return;
-      setNowS(Date.now() / 1000);
       refresh();
     }, CONF.pollSlowMs);
     return () => clearInterval(t);
@@ -2008,39 +2006,6 @@ const settle = (meta: string, files?: StreamFile[], kind?: string,
     setStopping(false);
   };
 
-  const dropThread = async (id: string) => {    if (!id || sending || dropping === id) return;
-    // This is the only destructive control in the console with neither a
-    // confirm() nor a disabled state, so N clicks issued N DELETEs.
-    if (!confirm('Delete this conversation? This cannot be undone.')) return;
-    setDropping(id);
-    abortRef.current?.abort();
-    reqRef.current++;
-    setQueued([]);
-    try {
-      await api.chatThreadDelete(id);
-    } catch (e) {
-      // Appended, not assigned: this used to replace the whole transcript with
-      // the failure, so a delete that did not work threw away the conversation
-      // the user was reading.
-      setMsgs((m) => [...m, {
-        id: nextId(), who: 'err',
-        text: `could not delete thread: ${e instanceof Error ? e.message : String(e)}`,
-      }]);
-      setDropping('');
-      return;
-    }
-    if (id === cid) {
-      rememberCid('');
-      setMsgs([]);
-      setCrumb('Chat');
-    }
-    // Out of the list here as well as on the server, so the poll's page-0
-    // merge cannot bring a deleted row back from the paged-in tail.
-    setThreads((prev) => prev.filter((t) => t.conversation_id !== id));
-    setDropping('');
-    refresh();
-  };
-
   const jumpToLatest = () => {
     const el = boxRef.current;
     if (!el) return;
@@ -2055,6 +2020,7 @@ const settle = (meta: string, files?: StreamFile[], kind?: string,
   };
 
   const vis = threads.filter((t) => !filter || (t.title || '').toLowerCase().includes(filter.toLowerCase()));
+  const closeSearch = useCallback(() => { setSearchOpen(false); setFilter(''); }, []);
 
   /* Only the bubble streaming right now is a live region. Every aria
      bubble used to carry aria-live, so a screen reader treated the
@@ -2084,16 +2050,18 @@ const settle = (meta: string, files?: StreamFile[], kind?: string,
       <div className="flex w-full max-h-[34vh] flex-none flex-col border-b border-white/10 bg-[#0b0b0e] lg:max-h-none lg:w-[248px] lg:border-b-0 lg:border-r">
           <div className="flex items-center justify-between px-3.5 pb-2 pt-3.5 text-xs font-bold tracking-wide">
             Threads
+          <span className="flex items-center gap-1.5">
           {/* "showing 50 of 65", not a bare 50 that reads as a total. */}
           <span className="rounded-full border border-white/10 bg-white/5 px-2.5 py-0.5 text-[10.5px] font-bold text-zinc-400">
             {!loaded ? '—' : total > threads.length ? `${threads.length} of ${total}` : threads.length}
           </span>
+          <button type="button" onClick={() => setSearchOpen(true)}
+                  aria-label="Search chats" title="Search chats"
+                  className="flex h-6 w-6 items-center justify-center rounded-full border border-white/10 bg-white/5 text-zinc-300 transition-colors duration-150 hover:bg-white/10 hover:text-zinc-100">
+            <Search size={12} />
+          </button>
+          </span>
         </div>
-        <Pane id="chat.filter">
-        <div className="px-2.5 pb-2">
-          <input value={filter} onChange={(e) => setFilter(e.target.value)} placeholder="Filter…" aria-label="Filter threads" className="w-full rounded-md border border-white/10 bg-black/40 px-2.5 py-1.5 text-xs outline-none focus:border-violet-400" />
-        </div>
-        </Pane>
         {/* Engine + model for the next chat. In the rail because these are
             properties of a conversation, not of a single message. */}
         <div className="space-y-1.5 px-2.5 pb-2">
@@ -2140,24 +2108,48 @@ const settle = (meta: string, files?: StreamFile[], kind?: string,
                 onClick={() => select(t)}
                 className="block w-full p-2.5 text-left"
               >
-                <div className="truncate pr-5 text-[12.5px] font-semibold">{(t.title || '(untitled)').slice(0, 90)}</div>
-                <div className="mt-1 text-[11px] text-zinc-muted">{t.updated ? ago(nowS - t.updated) : '—'}{t.turns ? ` · ${t.turns} turns` : ''}</div>
-              </button>
-              {/* Threads were undeletable in UI despite a working DELETE
-                  endpoint and client. The control appears on hover/focus so
-                  the rail stays clean. */}
-              <button
-                onClick={(e) => { e.stopPropagation(); dropThread(t.conversation_id); }}
-                disabled={dropping === t.conversation_id}
-                title={`Delete thread "${(t.title || 'untitled').slice(0, 40)}"`}
-                aria-label={`Delete thread ${(t.title || 'untitled').slice(0, 40)}`}
-                className="absolute right-1.5 top-1.5 flex h-6 w-6 items-center justify-center rounded text-sm leading-none text-zinc-muted opacity-0 transition-opacity duration-150 hover:bg-red-400/15 hover:text-red-200 focus:opacity-100 group-hover:opacity-100 disabled:opacity-40"
-              >
-                ×
+                <div className="truncate text-[12.5px] font-semibold">{(t.title || '(untitled)').slice(0, 90)}</div>
               </button>
             </div>
           ))}
         </div>
+        {searchOpen && createPortal(
+          <div className="fixed inset-0 z-[100] flex items-start justify-center bg-black/60 pt-[12vh] backdrop-blur-[3px]"
+               onPointerDown={(e) => { if (e.target === e.currentTarget) closeSearch(); }}>
+            <div role="dialog" aria-modal="true" aria-label="Search chats"
+                 className="w-[560px] max-w-[92vw] overflow-hidden rounded-xl border border-white/10 bg-surface-1 shadow-2xl">
+              <div className="flex items-center gap-2 border-b border-white/10 px-3">
+                <Search size={15} className="flex-none text-zinc-400" aria-hidden />
+                <input autoFocus value={filter}
+                       onChange={(e) => setFilter(e.target.value)}
+                       onKeyDown={(e) => { if (e.key === 'Escape') closeSearch(); }}
+                       placeholder="Search chats…"
+                       aria-label="Search chats"
+                       className="h-11 min-w-0 flex-1 bg-transparent text-sm outline-none placeholder:text-zinc-500" />
+                <button type="button" aria-label="Close search" onClick={closeSearch}
+                        className="flex h-6 w-6 flex-none items-center justify-center rounded-sm text-zinc-400 transition-colors hover:bg-white/5 hover:text-zinc-100">
+                  <X size={13} />
+                </button>
+              </div>
+              <div className="max-h-[46vh] overflow-y-auto p-1.5">
+                {vis.map((t) => (
+                  <button key={t.conversation_id} type="button"
+                          onClick={() => { select(t); closeSearch(); }}
+                          className="block w-full rounded-md px-2.5 py-2 text-left transition-colors hover:bg-white/5">
+                    <span className="block truncate text-[13px] font-medium text-zinc-100"
+                          title={t.title || ''}>{(t.title || '(untitled)').slice(0, 90)}</span>
+                  </button>
+                ))}
+                {!vis.length && (
+                  <p className="px-2.5 py-3 text-center text-[12px] text-zinc-500">
+                    {filter ? `No chats match "${filter}"` : 'No chats yet.'}
+                  </p>
+                )}
+              </div>
+            </div>
+          </div>,
+          document.body,
+        )}
       </div>
         )}
       <main id={mainId} tabIndex={-1} className="flex min-h-0 min-w-0 flex-1 flex-col outline-none">

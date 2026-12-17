@@ -146,80 +146,21 @@ def test_ambiguous_name_is_refused(parts_dir):
     assert "matches more than one" in out["error"]
 
 
-def test_the_app_builder_skill_is_deterministic_and_uses_metadata(monkeypatch):
-    """The Apps endpoints go through a DAG node, but that node must not pay
-    for a second model call just to call the builder."""
-    import agent_server
-    import apps
+def test_removed_section_skills_are_not_registered_and_fail_cleanly():
+    """part_*/app_* skills were removed from the registry (dormant for now).
+    A seeded section run must fail as a result, not raise through the
+    endpoint — the Apps/Parts routes answer 422 with this reason."""
     import skills
+    from section_runs import run_skill_direct
 
-    calls = {}
-
-    async def fake_build(description, *, existing=None, event=None, mode="build"):
-        calls.update({"description": description, "existing": existing,
-                      "event": event, "mode": mode})
-        return {"name": "QA Built", "description": description, "kind": "a2ui",
-                "schedule": "manual",
-                "surface": {"surfaceId": "s", "rootComponent": "root",
-                            "components": [{"id": "root", "component": "Text",
-                                            "text": "hi"}]},
-                "state": {}}
-
-    created = {}
-
-    def fake_create(spec):
-        created.update(spec)
-        return {**spec, "id": "qa-built-app"}
-
-    monkeypatch.setattr(agent_server, "_app_builder_generate", fake_build)
-    monkeypatch.setattr(apps, "create_app", fake_create)
-    registry = skills.SkillRegistry()
-    skill = registry.get("app_builder")
-    nodes = {"n:1": {"inputs": ["USER_QUERY"],
-                     "metadata": {"description": "a tiny status app",
-                                  "mode": "build", "name": "QA Built"}}}
-    result, _ = asyncio.run(skills.run_skill(
-        skill, "n:1", nodes, "test-app-skill", "a tiny status app", None))
-    assert result.success is True
-    assert result.output["app_id"] == "qa-built-app"
-    assert calls["description"] == "a tiny status app"
-    assert calls["mode"] == "build"
-    assert created["name"] == "QA Built"
-
-
-def test_the_app_builder_action_node_saves_the_surface(monkeypatch):
-    import agent_server
-    import apps
-    import skills
-
-    spec = {"id": "qa-action-app", "kind": "a2ui", "name": "QA Action",
-            "description": "sampler", "surface": {"surfaceId": "old",
-                                                  "components": []}}
-    saved = {}
-
-    async def fake_build(description, *, existing=None, event=None, mode="build"):
-        return {"surface": {"surfaceId": "new", "components": [
-                    {"id": "root", "component": "Text", "text": "updated"}]},
-                "state": {}}
-
-    def fake_save(app_id, surface, state=None, event=None):
-        saved.update({"app_id": app_id, "surface": surface, "event": event})
-        return {"id": app_id, "surface": surface, "state": state}
-
-    monkeypatch.setattr(agent_server, "_app_builder_generate", fake_build)
-    monkeypatch.setattr(apps, "save_a2ui_surface", fake_save)
-    skill = skills.SkillRegistry().get("app_builder")
-    event = {"action": "apply", "input": {"x": "1"}}
-    nodes = {"n:1": {"inputs": ["USER_QUERY"],
-                     "metadata": {"existing": spec, "event": event,
-                                  "mode": "action"}}}
-    result, _ = asyncio.run(skills.run_skill(
-        skill, "n:1", nodes, "test-app-action", "sampler", None))
-    assert result.success is True
-    assert saved["app_id"] == "qa-action-app"
-    assert saved["surface"]["surfaceId"] == "new"
-    assert saved["event"] == event
-    assert result.output["action"] == "apply"
+    reg = skills.SkillRegistry()
+    for name in ("part_analyst", "part_engineer", "part_blender",
+                 "app_worker", "app_builder"):
+        assert name not in reg.names(), name
+    result, _sid = asyncio.run(run_skill_direct(
+        "app_builder", "build something", run_kind="app"))
+    assert result.success is False
+    assert "not registered" in (result.error or "")
 
 
 def test_section_tools_are_local_and_not_advertised_as_mcp_tools():

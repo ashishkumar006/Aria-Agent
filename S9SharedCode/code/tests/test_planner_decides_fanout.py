@@ -20,6 +20,20 @@ SRC = pathlib.Path(flow.__file__).read_text(encoding="utf-8")
 PROMPT = (pathlib.Path(flow.__file__).parent / "prompts" / "planner.md")
 
 
+def test_node_why_survives_into_metadata():
+    """The planner's per-node `why` is declared on NodeSpec and folded into
+    metadata like goal/depth/label — undeclared, pydantic would drop it and
+    the reason would never reach the graph, replay or recovery."""
+    from schemas import NodeSpec
+
+    spec = NodeSpec.model_validate({
+        "skill": "sandbox_executor", "goal": "run the benchmark",
+        "why": "only executed code produces real timings",
+        "inputs": ["0"]})
+    assert spec.why == "only executed code produces real timings"
+    assert spec.merged()["why"] == "only executed code produces real timings"
+
+
 def test_there_is_no_facet_cap():
     assert not hasattr(flow, "MAX_RESEARCH_FACETS"), (
         "a facet cap is back: the planner's plan can be truncated again")
@@ -83,7 +97,7 @@ def test_the_planner_prompt_no_longer_prescribes_a_range():
     prompt = PROMPT.read_text(encoding="utf-8")
     for bad in ("researcher  x2-4", "2-4 `researcher`", "`retriever` → 2-4"):
         assert bad not in prompt, f"still prescribes: {bad!r}"
-    for must in ("retriever", "researcher", "author", "formatter", "deck"):
+    for must in ("retriever", "researcher", "author", "formatter"):
         assert must in prompt, must
 
 

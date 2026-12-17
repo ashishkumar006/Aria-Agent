@@ -321,6 +321,38 @@ def test_a_rendered_document_receipt_carries_the_incomplete_note(
     assert st.get("degraded") is True, st
 
 
+def test_produced_receipt_appends_to_formatter_prose_not_replaces(sessions_root):
+    """Live twice (e-bike + GraphQL runs): the produced-files receipt
+    overwrote the formatter's real answer, discarding the computed figures
+    the user explicitly asked the final answer to state. The receipt is a
+    manifest to append, not a replacement — unless the existing answer is
+    the sectioned body-paste the receipt exists to replace."""
+    script = {
+        "planner": {"nodes": [
+            {"skill": "researcher", "inputs": [],
+             "metadata": {"label": "a", "question": "facet A"}},
+            {"skill": "formatter", "inputs": ["n:a"], "metadata": {}},
+        ]},
+        "researcher": {"question": "q", "findings": "evidence"},
+        "formatter": {
+            "final_answer": "Break-even is 28.57 units; month-12 cashflow "
+                            "is EUR 1,411,500.",
+            "produced": [{
+                "artifact": "art:" + "a" * 16,
+                "filename": "Report.pdf",
+                "format": "pdf",
+                "stats": {"words": 1200, "sections": 4},
+            }],
+        },
+    }
+    answer = _run("make a report with figures", _FakeLLM(script),
+                  session_id="s8-doc-figures")
+    assert "28.57" in answer, answer
+    assert "1,411,500" in answer, answer
+    assert "Created 1 document" in answer, answer
+    assert "Report.pdf" in answer, answer
+
+
 # ── the replacement chain, as a pure function ───────────────────────────────
 
 def test_a_cancelled_run_is_not_recorded_as_degraded(sessions_root):

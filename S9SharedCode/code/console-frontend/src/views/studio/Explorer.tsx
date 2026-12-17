@@ -4,6 +4,7 @@ import { useVirtualizer } from '@tanstack/react-virtual';
 import { api, type CodeEntry, type StudioRoot } from '../../api';
 import { isUnderRoot, joinPath } from '../../lib/studioSession';
 import { fileVisual, FOLDER_CLS } from './fileIcons';
+import { Empty } from './ui';
 
 /** The studio file tree.
  *
@@ -35,8 +36,8 @@ interface Node {
 
 /* A row verb. Revealed with its row rather than always on screen; `!` on the
    colour so a hovered `del` still reads as the dangerous one. */
-const rowAct = 'rounded-md px-1.5 py-0.5 text-[10px] font-semibold text-zinc-muted '
-  + 'transition-colors hover:bg-white/10 hover:!text-zinc-100';
+const rowAct = 'rounded-sm px-1.5 py-0.5 text-[10px] font-mono font-semibold text-zinc-muted '
+  + 'transition-colors duration-150 hover:bg-white/5 hover:!text-zinc-200';
 
 /* VS Code's tree indent, in px. The chevron sits in a 16px slot; each depth
    level shifts content by INDENT, and guides are drawn on the same ladder so
@@ -109,18 +110,20 @@ export function Explorer({ sid, roots, onOpen, activePath,
   const virt = useVirtualizer({
     count: flat.length,
     getScrollElement: () => parentRef.current,
-    // 20px was the virtualizer's row height, and the browser pass measured the
-    // result as a 13-17px hit target: a file tree you have to aim at. 26 keeps
-    // the density a tree wants and puts the row above the comfortable-click
-    // floor.
-    estimateSize: () => 30,
+    // OpenCode reading: tight tree rows, ~22px each, monospace file names.
+    estimateSize: () => 22,
     overscan: 12,
   });
 
+  /* Per-path tickets: two loads of one folder (expand-all racing a
+     re-read) must not let the slower, older listing overwrite the newer. */
+  const loadSeq = useRef<Record<string, number>>({});
   const load = useCallback(async (path: string) => {
+    const mine = (loadSeq.current[path] = (loadSeq.current[path] || 0) + 1);
     setLoading((l) => ({ ...l, [path]: true }));
     try {
       const r = await api.codeTree(path, undefined, sid);
+      if (loadSeq.current[path] !== mine) return '';
       const entries = (r?.entries || []).filter(
         (e: CodeEntry) => !!e && !!e.name);
       const nodes = entries.map((e: CodeEntry) => ({
@@ -131,11 +134,14 @@ export function Explorer({ sid, roots, onOpen, activePath,
       setErrors((x) => { const n = { ...x }; delete n[path]; return n; });
       return '';
     } catch (e) {
+      if (loadSeq.current[path] !== mine) return '';
       const msg = e instanceof Error ? e.message : String(e);
       setErrors((x) => ({ ...x, [path]: msg }));
       return msg;
     } finally {
-      setLoading((l) => ({ ...l, [path]: false }));
+      if (loadSeq.current[path] === mine) {
+        setLoading((l) => ({ ...l, [path]: false }));
+      }
     }
   }, [sid]);
 
@@ -282,11 +288,8 @@ export function Explorer({ sid, roots, onOpen, activePath,
           re-read; this row is the EXPLORER's own action bar (VS Code keeps
           New File / New Folder there), not a second copy of that. */}
       {!roots.length && (
-        <p className="px-3 py-2 text-[12px] leading-relaxed text-zinc-muted">
-          This session holds no folders yet, so nothing can be read or written
-          — it does not fall back to a shared workspace. Add one above, or make
-          an empty playground.
-        </p>
+        <Empty icon={<FolderOpen size={28} />} title="No folders yet"
+               sub="This session holds no folders, so nothing can be read or written — it does not fall back to a shared workspace. Add one from the Projects button, or open a folder from the session header." />
       )}
       <div ref={parentRef} className="min-h-0 flex-1 overflow-auto pb-6">
         {virt.getTotalSize() > 0 && (
@@ -339,7 +342,7 @@ export function Explorer({ sid, roots, onOpen, activePath,
                       onClick={() => toggle(n)}
                       aria-label={`${isOpen ? 'Collapse' : 'Expand'} ${n.path}`}
                       className="z-10 flex h-4 w-4 flex-none items-center justify-center text-zinc-muted">
-                      {loading[n.path] ? '…' : (isOpen ? <ChevronDown size={12} /> : <ChevronRight size={12} />)}
+                      {loading[n.path] ? '…' : (isOpen ? <ChevronDown size={10} /> : <ChevronRight size={10} />)}
                     </button>
                   ) : <span className="z-10 w-4 flex-none" />}
                   {!editState && !n.pseudo && (
@@ -352,10 +355,10 @@ export function Explorer({ sid, roots, onOpen, activePath,
                   {editState ? (
                     <>
                       {n.pseudo === 'newfile' && (
-                        <FilePlus size={12} aria-hidden className="flex-none text-zinc-500" />
+                        <FilePlus size={11} aria-hidden className="flex-none text-zinc-400" />
                       )}
                       {n.pseudo === 'mkdir' && (
-                        <Folder size={12} aria-hidden className="flex-none text-zinc-500" />
+                        <Folder size={11} aria-hidden className="flex-none text-zinc-400" />
                       )}
                       <input
                         autoFocus
@@ -368,16 +371,16 @@ export function Explorer({ sid, roots, onOpen, activePath,
                         onBlur={() => void editState.commit()}
                         placeholder={editState.placeholder}
                         aria-label={editState.aria}
-                        className="min-w-0 flex-1 rounded-md border border-white/20 bg-surface-1 px-1.5 py-0.5 text-[12px] text-zinc-100 outline-none placeholder:text-zinc-600" />
+                        className="min-w-0 flex-1 rounded-sm border border-white/20 bg-surface-1 px-1.5 py-0.5 font-mono text-[11.5px] text-zinc-100 outline-none ide-focus placeholder:text-zinc-400" />
                     </>
                   ) : (
                     <button
                       type="button"
                       onClick={() => (n.dir ? toggle(n) : onOpen(n.path))}
                       className={
-                        'min-w-0 flex-1 truncate text-left text-[13.5px] '
-                        + (n.dir ? 'text-zinc-100' : 'text-zinc-300')
-                        + (active ? ' text-zinc-200' : '')
+                        'min-w-0 flex-1 truncate text-left font-mono text-[11px] leading-none '
+                        + (n.dir ? 'text-zinc-200' : 'text-zinc-300')
+                        + (active ? ' text-accent' : '')
                       }
                       title={n.path}>
                       {n.name}

@@ -188,6 +188,10 @@ def test_mcp_names_the_tools_chat_claims():
     definitions in the tool child process."""
     import agent_server
     src = (CODE / "mcp_server.py").read_text(encoding="utf-8")
+    tools_dir = CODE / "mcp_tools"
+    if tools_dir.is_dir():
+        src += "\n" + "\n".join(p.read_text(encoding="utf-8")
+                                 for p in sorted(tools_dir.glob("*.py")))
     defined = set(re.findall(r"@mcp\.tool\(\)\s*\n(?:async )?def (\w+)", src))
     assert defined, "no @mcp.tool() definitions parsed — the scan broke"
     mcp_side = {n for n in agent_server._CHAT_TOOLS

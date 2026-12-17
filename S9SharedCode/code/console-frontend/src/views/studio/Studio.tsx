@@ -1,9 +1,10 @@
 import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
-import { ArrowLeft, ArrowUpRight, ChevronRight, Code2, Eye, FileDiff, FileText, FolderOpen, FolderPlus, FolderTree, GitBranch, Globe, PanelLeftOpen, PanelRightClose, PanelRightOpen, Play, Plus, RefreshCw, ScrollText, Search, ShieldAlert, Terminal, TriangleAlert, X } from 'lucide-react';
+import { ArrowLeft, ArrowUpRight, ChevronRight, Code2, Eye, FileDiff, FileText, FolderOpen, FolderPlus, FolderTree, GitBranch, Globe, Maximize2, PanelBottomOpen, PanelLeftOpen, PanelRightClose, PanelRightOpen, Play, Plus, RefreshCw, ScrollText, Search, ShieldAlert, Terminal, TriangleAlert, X } from 'lucide-react';
 import { useNavigate } from 'react-router-dom';
 import MonacoEditor, { type EditorHandle } from '../../components/MonacoEditor';
 import { renderMarkdown } from '../../components/markdown';
 import { api } from '../../api';
+import { toast } from 'sonner';
 import type { StudioChange, StudioCheckpoint, StudioHunk, StudioSession } from '../../api';
 import { groupChanges, pickRedo, pickUndo, restoreLabel, restoreParts } from './timeline';
 import { Splitter, useSplit, useSplitPx } from '../../lib/useSplit';
@@ -31,6 +32,11 @@ const DRAWER_LABEL: Record<PanelId, string> = {
   browser: 'Browser', runs: 'Runs', terminal: 'Terminal', context: 'Context',
 };
 
+/** One typeface across the whole studio: Aria's default sans stack (the same
+ *  `--font-sans` the console body uses). Monaco and the terminal receive it
+ *  via their fontFamily options; UI text via the `.studio-oc` CSS override. */
+export const STUDIO_FONT = '"Inter Variable", "Inter", ui-sans-serif, system-ui, sans-serif';
+
 /* The drawer wears the same identity as the activity bar that opens it:
    one icon, one tile, the console's own card-head language. */
 /* The console's own section symbols (the `RAIL` in components/ui.tsx) wherever
@@ -56,6 +62,30 @@ const DRAWER_ICON: Record<PanelId, ReactNode> = {
    they live in the right-hand slide-over, which is always available. */
 const SHOW_SESSIONS = false;
 const SHOW_WORKBENCH = true;
+
+/* The letter tile on a session tab (and the breadcrumb's project tile) gets
+   a gentle colour of its own, chosen by hashing the session id — not random
+   per render (that would flicker on every repaint) and not one colour for
+   every project. Same session, same colour, every load; different sessions
+   read apart at a glance. */
+const TILE_TONES: Array<{ backgroundColor: string; color: string }> = [
+  { backgroundColor: 'rgba(251,113,133,0.16)', color: '#fda4af' },
+  { backgroundColor: 'rgba(251,191,36,0.14)', color: '#fcd34d' },
+  { backgroundColor: 'rgba(52,211,153,0.14)', color: '#6ee7b7' },
+  { backgroundColor: 'rgba(56,189,248,0.14)', color: '#7dd3fc' },
+  { backgroundColor: 'rgba(167,139,250,0.16)', color: '#c4b5fd' },
+  { backgroundColor: 'rgba(244,114,182,0.14)', color: '#f9a8d4' },
+  { backgroundColor: 'rgba(45,212,191,0.14)', color: '#5eead4' },
+  { backgroundColor: 'rgba(251,146,60,0.14)', color: '#fdba74' },
+];
+function tileTone(key: string): { backgroundColor: string; color: string } {
+  let h = 2166136261;
+  for (let i = 0; i < key.length; i++) {
+    h ^= key.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return TILE_TONES[Math.abs(h) % TILE_TONES.length];
+}
 
 const CodePage = lazy(() => import('../Code'));
 
@@ -118,7 +148,55 @@ function emptyBuffer(path: string): Buffer {
            hunks: [], reviewBase: '', conflict: '' };
 }
 
-function StudioShell({ sid, onSwitch }: { sid: string; onSwitch: (s: string) => void }) {
+/** Floating card when text is selected in an editor: ask about exactly
+ *  those lines; submitting inserts the reference into the composer. */
+function SelectionPopup({ info, value, onChange, onSubmit, onClose }: {
+  info: { path: string; startLine: number; endLine: number; text: string };
+  value: string;
+  onChange: (v: string) => void;
+  onSubmit: () => void;
+  onClose: () => void;
+}) {
+  return (
+    <div className="sel-popup absolute right-3 top-3 z-20 w-[340px] max-w-[92%] rounded-md border border-white/10 bg-[#121218] p-3 shadow-depth"
+         role="dialog" aria-label="Ask about the selection">
+      <div className="flex items-center gap-2">
+        <span className="min-w-0 flex-1 truncate font-mono text-[11px] text-zinc-300"
+              title={`${info.path} lines ${info.startLine}-${info.endLine}`}>
+          {info.path}:{info.startLine}-{info.endLine}
+        </span>
+        <button type="button" aria-label="Close" onClick={onClose}
+                className="flex h-6 w-6 flex-none items-center justify-center rounded-sm text-zinc-400 hover:bg-white/5 hover:text-zinc-100">
+          <X size={12} />
+        </button>
+      </div>
+      <pre aria-hidden
+           className="mt-2 max-h-[72px] overflow-hidden whitespace-pre-wrap break-words border-l-2 border-violet-400/50 pl-2 font-mono text-[11px] leading-snug text-zinc-400">{info.text.split('\n').slice(0, 4).join('\n')}</pre>
+      <div className="mt-2 flex gap-1.5">
+        <input autoFocus value={value}
+               onChange={(e) => onChange(e.target.value)}
+               onKeyDown={(e) => {
+                 if (e.key === 'Enter') { e.preventDefault(); onSubmit(); }
+                 if (e.key === 'Escape') onClose();
+               }}
+               placeholder="Ask about these lines…"
+               aria-label="Question about the selection"
+               className="min-w-0 flex-1 rounded-sm border border-white/10 bg-black/40 px-2 py-1.5 text-[12.5px] outline-none focus:border-violet-400/60 placeholder:text-zinc-500" />
+        <button type="button" onClick={onSubmit} disabled={!value.trim()}
+                className="flex-none rounded-sm bg-violet-400 px-2.5 py-1.5 text-[12px] font-bold text-[#0b0b0e] transition-colors hover:bg-violet-300 disabled:opacity-40">
+          Ask
+        </button>
+      </div>
+    </div>
+  );
+}
+
+function StudioShell({ sid, onSwitch, ws, sessions }: {
+  sid: string;
+  onSwitch: (s: string) => void;
+  ws: ReturnType<typeof useStudioWorkspace>;
+  sessions: ReturnType<typeof useStudioSessions>;
+}) {
   /* Every other route titles itself through `TopBar`, and the studio
      deliberately renders no TopBar — so the browser tab kept showing whatever
      the last visible page had set it to ("Aria · Research"), which makes the
@@ -128,8 +206,9 @@ function StudioShell({ sid, onSwitch }: { sid: string; onSwitch: (s: string) => 
   useEffect(() => {
     document.title = 'Aria · Studio';
   }, [sid]);
-  const ws = useStudioWorkspace(sid);
-  const sessions = useStudioSessions(sid);
+  /* ws + sessions are lifted to Studio() (above the keyed shell) so a
+     session switch doesn't remount them: the tab strip and breadcrumb now
+     stay put while the per-session workbench swaps underneath. */
   const runs = useStudioRuns(sid);
   const [buffers, setBuffers] = useState<Record<string, Buffer>>({});
   const [tabs, setTabs] = useState<string[]>([]);
@@ -166,6 +245,17 @@ function StudioShell({ sid, onSwitch }: { sid: string; onSwitch: (s: string) => 
       return n;
     });
   }, [sid]);
+  /* The strip scrolls, so the active tab must scroll INTO view: with more
+     sessions than fit, switching to #11 from the Projects dialog landed on
+     a strip still showing #1–#4 with no marker of where you were. The
+     strip used to slice(0, 10) outright — a silent cap TEST §12.1 forbids;
+     every session now renders and this keeps the current one reachable. */
+  useEffect(() => {
+    const strip = sessionStripRef.current;
+    if (!strip) return;
+    const el = strip.querySelector<HTMLElement>(`[data-session-tab="${CSS.escape(sid)}"]`);
+    el?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+  }, [sid, sessions.sessions.length, closedTabs.size]);
   /* Reported by the conversation so the top bar's ring can show it, and kept
      per session: the ring used to sit at 0% after a reload or a session switch
      because only a LIVE run reports context, so the last real measurement was
@@ -210,17 +300,65 @@ function StudioShell({ sid, onSwitch }: { sid: string; onSwitch: (s: string) => 
   const [previewMd, setPreviewMd] = useState(false);
   /* A file switch must not inherit the previous file's render mode: opening an
      .html after a rendered .md showed the HTML source as prose. */
-  useEffect(() => { setPreviewMd(false); }, [previewPath]);
+  /* Markdown files open RENDERED by default — the source is one toggle away
+     (the eye/code button in the preview header). */
+  useEffect(() => {
+    setPreviewMd(previewPath.toLowerCase().endsWith('.md'));
+  }, [previewPath]);
+  /* Editor/selection → ask popup: selecting text in either Monaco surface
+     opens a small card whose question is inserted into the composer with
+     the file + line reference, so the agent works on exactly those lines. */
+  const [selInfo, setSelInfo] = useState<{
+    source: 'editor' | 'preview'; path: string;
+    startLine: number; endLine: number; text: string;
+  } | null>(null);
+  const [selQuery, setSelQuery] = useState('');
+  const [insertReq, setInsertReq] = useState<{ text: string; n: number } | null>(null);
+  const noteSelection = useCallback((
+    source: 'editor' | 'preview', path: string, fullText: string,
+    info: { selStart: number; selEnd: number; selLen: number },
+  ) => {
+    if (!info.selLen || !path) { setSelInfo(null); return; }
+    const startLine = fullText.slice(0, info.selStart).split('\n').length;
+    const endLine = fullText.slice(0, info.selEnd).split('\n').length;
+    const text = fullText.slice(info.selStart, info.selEnd);
+    setSelInfo((prev) => (
+      prev && prev.path === path && prev.startLine === startLine
+      && prev.endLine === endLine && prev.text === text
+        ? prev
+        : { source, path, startLine, endLine, text }
+    ));
+  }, []);
+  const submitSelection = useCallback(() => {
+    if (!selInfo) return;
+    const snippet = selInfo.text.split('\n').slice(0, 12)
+      .map((l) => `> ${l}`).join('\n');
+    const insertText = `@${selInfo.path.replace(/^\.[\\/]+/, '')} lines ${selInfo.startLine}-${selInfo.endLine}:\n${snippet}\n${selQuery.trim()}`;
+    setInsertReq({ text: insertText, n: Date.now() });
+    setSelInfo(null);
+    setSelQuery('');
+  }, [selInfo, selQuery]);
   /** Open a panel as a tab: add it if it is not open, then focus it. Declared
    *  here because the composer's own verbs (changes, files) open panels. */
   const openPanel = useCallback((id: PanelId) => {
+    // Focus, don't duplicate: opening Git five times made five Git tabs.
+    // Terminal is deduped too — its Dock keeps multiple SHELLS internally,
+    // so extra panel tabs bought nothing but orphan strips.
+    const existing = openPanels.find((t) => t.id === id);
+    if (existing) {
+      setDrawerKey(existing.key);
+      setDrawer(id);
+      setPanelOpen(true);
+      setPanelMenu(false);
+      return;
+    }
     const key = `${id}-${++panelSeq.current}`;
     setOpenPanels((list) => [...list, { key, id }]);
     setDrawerKey(key);
     setDrawer(id);
     setPanelOpen(true);
     setPanelMenu(false);
-  }, []);
+  }, [openPanels]);
   /* The dock keeps its own open/tab/height state rather than borrowing the
      drawer's: collapsing a terminal must not lose its scrollback, and the
      height is a person's choice that outlives any one pane. */
@@ -285,9 +423,14 @@ function StudioShell({ sid, onSwitch }: { sid: string; onSwitch: (s: string) => 
   const edRef = useRef<EditorHandle | null>(null);
   const reviewRef = useRef<ReviewHandle | null>(null);
 
+  /* Sequence guards: a refresh that resolves after a newer one (a session
+     switch, a turn landing) must not repaint the older truth over it. */
+  const pendingSeq = useRef(0);
   const loadPending = useCallback(async () => {
+    const mine = ++pendingSeq.current;
     try {
       const got = await api.studioChanges(sid);
+      if (pendingSeq.current !== mine) return;
       const map: Record<string, StudioChange> = {};
       for (const c of got?.changes || []) map[c.path] = c;
       setPending(map);
@@ -298,9 +441,12 @@ function StudioShell({ sid, onSwitch }: { sid: string; onSwitch: (s: string) => 
     }
   }, [sid]);
 
+  const cpSeq = useRef(0);
   const loadCheckpoints = useCallback(async () => {
+    const mine = ++cpSeq.current;
     try {
       const got = await api.studioCheckpoints(sid);
+      if (cpSeq.current !== mine) return;
       setCheckpoints(got?.checkpoints || []);
       setActed(got?.acted || []);
     } catch { /* same reasoning as loadPending */ }
@@ -330,11 +476,13 @@ function StudioShell({ sid, onSwitch }: { sid: string; onSwitch: (s: string) => 
                            liveQuery: '(min-width: 1100px)' });
   /* The slide-over's width, in pixels, persisted per window. It is a flex
      child now (not an overlay), so this is what the conversation yields. */
-  const drawerPx = useSplitPx({ storageKey: 'aria.studio.drawer', initial: 440,
+  const drawerPx = useSplitPx({ storageKey: 'aria.studio.drawer', initial: 400,
                                 min: 320, max: 1400 });
-  /* The Explorer's own split: file tree ↔ preview, as a share of the panel. */
+  /* The Explorer's own split: file tree ↔ preview, as a share of the panel.
+     Tree gets the smaller share by default — the preview is reading matter
+     and was being squeezed to a clipped sliver at 46%. */
   const explorerSplit = useSplit({ storageKey: 'aria.studio.explorer_split',
-                                   default: 46, min: 25, max: 70 });
+                                   default: 38, min: 22, max: 70 });
 
   const roots = ws.ws?.roots || [];
 
@@ -479,12 +627,26 @@ function StudioShell({ sid, onSwitch }: { sid: string; onSwitch: (s: string) => 
                                     { confirm: true, mtime: buf.mtime, sid });
       if (r?.error) { setStatus(r.error); return; }
       if (!r?.ok) { setStatus(r?.backup ? 'written with a backup' : 'saved'); }
+      toast.success('Saved', { description: BASENAME(buf.path) });
+      /* No clock fallback. The mtime is the drift guard's only truth, and
+         Date.now() is the CLIENT's clock — the exact skew TEST §11.1 pins,
+         where the second Ctrl+S of a file was refused forever. A write
+         that returns no mtime keeps the OLD stamp (the next save is then
+         refused honestly rather than armed with a guessed one) and says so
+         on the buffer; reloading the file is the way back to a real stamp. */
+      const newMtime = typeof (r as { mtime?: number })?.mtime === 'number'
+        ? (r as { mtime: number }).mtime : undefined;
       setBuffers((b) => ({ ...b, [buf.path]: {
         ...b[buf.path], base: buf.text,
-        mtime: typeof (r as { mtime?: number })?.mtime === 'number'
-          ? (r as { mtime: number }).mtime : Date.now(),
+        mtime: newMtime ?? b[buf.path]?.mtime,
+        conflict: newMtime === undefined
+          ? 'saved, but the server returned no mtime — reload this file '
+            + 'before saving again'
+          : (b[buf.path]?.conflict || ''),
       } }));
-      setStatus(r?.unchanged ? 'already on disk' : `saved ${buf.path}`);
+      setStatus(newMtime === undefined
+        ? `saved ${buf.path} — the server sent no mtime; reload before the next save`
+        : r?.unchanged ? 'already on disk' : `saved ${buf.path}`);
       /* A save moves the file relative to the baseline the pending hunks were
          measured against, so the review has to be re-read: showing hunks that
          can no longer be found is how a click turns into a refusal. */
@@ -561,6 +723,7 @@ function StudioShell({ sid, onSwitch }: { sid: string; onSwitch: (s: string) => 
       setStatus(action === 'keep'
         ? `kept one hunk of ${path} · ${r?.hunks_remaining ?? 0} left to review`
         : `reverted one hunk of ${path} · ${r?.hunks_remaining ?? 0} left`);
+      toast.success(action === 'keep' ? 'Hunk kept' : 'Hunk reverted');
       if (action === 'revert') {
         const f = await api.codeFile(path, undefined, sid) as
           (Awaited<ReturnType<typeof api.codeFile>> & { error?: string }) | null;
@@ -765,30 +928,29 @@ function StudioShell({ sid, onSwitch }: { sid: string; onSwitch: (s: string) => 
     void loadCheckpoints();
   }, [loadPending, loadCheckpoints]);
 
-  /* One project (folder) per session. Adding a new one replaces the old. */
-  const setProject = useCallback(async (path: string): Promise<string> => {
-    let err = '';
-    for (const r of roots) {
-      if (r.path === path) continue;
-      err = await ws.removeFolder(r.path);
-      if (err) return err;
-    }
-    if (!roots.some((r) => r.path === path)) err = await ws.addFolder(path);
-    return err;
+  /* Add a folder BESIDE the ones this session already holds. The backend
+     supports up to 8 roots and `@`/explorer/git all resolve across them;
+     this used to remove every other root first, so "open a second folder"
+     silently threw the first project (its buffers, mentions and review
+     paths) away. Switching projects wholesale is the Projects dialog's
+     job — it mints a new session — not the add-folder flow's. */
+  const addProjectRoot = useCallback(async (path: string): Promise<string> => {
+    if (roots.some((r) => r.path === path)) return '';
+    return ws.addFolder(path);
   }, [roots, ws]);
 
   const addFolder = useCallback(async () => {
     const p = folderPath.trim();
     setAdding(false); setFolderPath('');
     if (!p) return;
-    const err = await setProject(p);
+    const err = await addProjectRoot(p);
     // The server's reason is the useful part: "not a folder", "does not
     // exist", or the state-dir rule that keeps sessions/ out of reach.
     setStatus(err || `opened ${p}`);
     // A folder adds the session to the registry; the rail must not wait for
     // a remount to show it.
     void sessions.reload();
-  }, [folderPath, setProject, sessions]);
+  }, [folderPath, addProjectRoot, sessions]);
 
   /* Unsaved buffers were shown in the footer, which is gone; the tab strip
      already marks a modified buffer, so the list itself is not needed. */
@@ -958,7 +1120,7 @@ function StudioShell({ sid, onSwitch }: { sid: string; onSwitch: (s: string) => 
     try {
       const r = await api.studioPickFolder();
       if (r?.path) {
-        const err = await setProject(r.path);
+        const err = await addProjectRoot(r.path);
         setStatus(err || `opened ${r.path}`);
         void sessions.reload();
       } else if (r?.cancelled) {
@@ -974,7 +1136,7 @@ function StudioShell({ sid, onSwitch }: { sid: string; onSwitch: (s: string) => 
     } finally {
       setPickingFolder(false);
     }
-  }, [pickingFolder, setProject, sessions]);
+  }, [pickingFolder, addProjectRoot, sessions]);
 
   const addFolderHere = useCallback(() => {
     openPanel('explorer');
@@ -985,12 +1147,12 @@ function StudioShell({ sid, onSwitch }: { sid: string; onSwitch: (s: string) => 
      the picker only greyed the refusal ahead of time. */
   const pickFolder = useCallback(async (p: string) => {
     setPickerOpen(false);
-    const err = await setProject(p);
+    const err = await addProjectRoot(p);
     setStatus(err || `opened ${p}`);
     void sessions.reload();
-    // Picking a folder from disk makes it the project: reveal its tree.
+    // Picking a folder from disk makes it part of the project: reveal its tree.
     if (!err) openPanel('explorer');
-  }, [setProject, sessions, openPanel]);
+  }, [addProjectRoot, sessions, openPanel]);
 
 
 
@@ -1014,37 +1176,36 @@ function StudioShell({ sid, onSwitch }: { sid: string; onSwitch: (s: string) => 
     : `${model || 'Auto model'} · no context measurement yet`;
 
   return (
-    <div className="studio-oc relative flex h-full min-h-0 w-full flex-col overflow-hidden bg-void">
+    <div className="studio-oc session-enter relative flex h-full min-h-0 w-full flex-col overflow-hidden bg-void">
       {/* One fixed bar above the row: console exit, session tabs, the open
           panel tabs, and the context / toggle controls. It never shrinks, so
           the toggle cannot move when the slide-over opens, and the panel tabs
           share its line. */}
-      <div className="flex flex-none items-center gap-1 border-b border-glass-border bg-surface-0 px-2 py-1.5">
+      <div className="flex flex-none items-center gap-1 border-b border-glass-border bg-surface-0 px-2 py-0.5">
         <button type="button" onClick={() => navigate('/console')}
                 aria-label="Back to the console" title="Back to the console"
-                className="flex h-7 flex-none items-center gap-1.5 rounded-md px-2 text-[12px] text-zinc-400 transition-colors hover:bg-white/5 hover:text-zinc-100">
-          <ArrowLeft size={13} />
-          <span className="hidden sm:inline">Console</span>
+                className="flex h-6 flex-none items-center gap-1 rounded-sm border border-transparent px-2 text-[11px] font-medium text-zinc-400 transition-colors duration-150 hover:bg-white/5 hover:text-zinc-200 hover:border-white/10">
+          <ArrowLeft size={12} />
+          <span className="hidden sm:inline ide-mono">Console</span>
         </button>
-        <span aria-hidden className="h-4 w-px flex-none bg-white/10" />
+        <span aria-hidden className="h-3 w-px flex-none bg-white/10" />
         <div className="relative flex min-w-0 flex-1 items-center">
           <div ref={sessionStripRef}
                className="flex min-w-0 flex-1 items-center gap-1 overflow-x-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
-            {visibleSessions.slice(0, 10).map((s, i) => {
+            {visibleSessions.map((s) => {
             const on = s.sid === sid;
             return (
-              <div key={s.sid} className="flex flex-none items-center">
-                {/* Small vertical rule between tab outlines. */}
-                {i > 0 && <span aria-hidden className="mx-1 h-4 w-px flex-none bg-white/10" />}
+              /* Every tab is the same width: uneven tabs made the strip read
+                 as a row of unrelated chips and hid how many sessions were
+                 actually open. Long names truncate in their fixed allotment;
+                 the strip scrolls when they no longer fit. */
+              <div key={s.sid} className="flex w-[176px] flex-none items-center">
                 <div title={sessionLabels.get(s.sid) || sessionName(s)}
-                     className={'group flex w-[180px] flex-none items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-[12px] transition-colors '
-                       + (on ? 'bg-accent/20 font-medium text-zinc-50'
-                             : 'text-zinc-muted hover:bg-white/5 hover:text-zinc-200')}>
-                  {/* The active session gets a violet edge, not just a lighter
-                      grey: with ten tabs of similar weight the current one has
-                      to be findable without reading every label. */}
-                  {on && <span aria-hidden className="h-4 w-1 flex-none rounded-full bg-accent" />}
-                  <span aria-hidden className="flex h-4 w-4 flex-none items-center justify-center rounded bg-accent/20 font-bold text-[10px] text-accent">
+                     data-session-tab={s.sid}
+                     className={'group ide-tab w-full min-w-0 items-center gap-1 px-2 py-1 ' + (on ? 'active' : '')}>
+
+                  <span aria-hidden style={tileTone(s.sid)}
+                        className="flex h-3.5 w-3.5 flex-none items-center justify-center rounded font-bold text-[9px]">
                     {(sessionLabels.get(s.sid) || sessionName(s)).slice(0, 1).toUpperCase()}
                   </span>
                   <button type="button" onClick={() => onSwitch(s.sid)}
@@ -1062,16 +1223,16 @@ function StudioShell({ sid, onSwitch }: { sid: string; onSwitch: (s: string) => 
                               if (next) onSwitch(next.sid);
                             }
                           }}
-                          className="flex h-4 w-4 flex-none items-center justify-center rounded text-zinc-500 opacity-0 transition hover:bg-white/10 hover:text-danger group-hover:opacity-100 group-focus-within:opacity-100 focus-visible:opacity-100">
-                    <X size={11} />
+                          className="-m-1 flex h-6 w-6 flex-none items-center justify-center rounded-sm text-zinc-400 ide-tab-close hover:text-red-400">
+                    <X size={10} />
                   </button>
                 </div>
               </div>
             );
           })}
           <button type="button" onClick={newSession} aria-label="New session" title="New session"
-                  className="flex h-7 w-7 flex-none items-center justify-center rounded-lg text-zinc-muted transition-colors hover:bg-white/5 hover:text-zinc-100">
-            <Plus size={13} />
+                  className="flex h-6 w-6 flex-none items-center justify-center rounded-sm text-zinc-muted transition-colors duration-150 hover:bg-white/5 hover:text-zinc-200">
+            <Plus size={12} />
           </button>
           </div>
           {/* The strip hides its scrollbar, so with enough sessions the tabs
@@ -1080,8 +1241,8 @@ function StudioShell({ sid, onSwitch }: { sid: string; onSwitch: (s: string) => 
           {visibleSessions.length > 6 && (
             <button type="button" aria-label="Scroll sessions" title="More sessions"
                     onClick={() => sessionStripRef.current?.scrollBy({ left: 380, behavior: 'smooth' })}
-                    className="absolute right-0 top-1/2 flex h-6 w-6 -translate-y-1/2 items-center justify-center rounded-md border border-glass-border bg-surface-1 text-zinc-400 shadow-md transition-colors hover:text-zinc-100">
-              <ChevronRight size={12} />
+                    className="absolute right-0 top-1/2 -translate-y-1/2 flex h-5 w-5 flex-none items-center justify-center rounded-sm border border-transparent text-zinc-400 transition-colors duration-150 hover:bg-white/5 hover:text-zinc-200 hover:border-white/10">
+              <ChevronRight size={11} />
             </button>
           )}
         </div>
@@ -1089,26 +1250,39 @@ function StudioShell({ sid, onSwitch }: { sid: string; onSwitch: (s: string) => 
       {/* Second row: the context ring and the panel toggle, moved out of the
           top bar so the session tabs get the full width. Right-aligned, same
           height as the controls they carried. */}
-      <div className="flex flex-none items-center justify-between gap-2 border-b border-glass-border bg-surface-0 px-2 py-1">
+      <div className="flex flex-none items-center justify-between gap-2 border-b border-glass-border bg-surface-0 px-2 py-0.5">
         {/* Breadcrumb: the second row now names what you are looking at. */}
-        <div className="flex min-w-0 items-center gap-1.5 text-[11px]">
-          <span className="flex-none rounded bg-accent/20 px-1.5 py-0.5 font-bold text-accent">
+        <div className="flex min-w-0 items-center gap-1 text-[10px] ide-mono uppercase tracking-[0.12em]">
+          <span style={tileTone(roots[0]?.path || roots[0]?.name || 'project')}
+                className="flex-none rounded px-1.5 py-0.5 font-bold text-[9px]">
             {(roots[0]?.name || 'P').slice(0, 1).toUpperCase()}
           </span>
-          <span className="flex-none text-zinc-400">{roots[0]?.name || 'project'}</span>
-          <span className="text-zinc-600">/</span>
-          <span className="min-w-0 truncate text-zinc-200">{sessionLabels.get(sid) || 'session'}</span>
+          <span className="flex-none text-zinc-300">{roots[0]?.name || 'project'}</span>
+          <span className="text-zinc-400">/</span>
+          <span className="min-w-0 truncate font-semibold text-zinc-100">{sessionLabels.get(sid) || 'session'}</span>
         </div>
-        <div className="flex flex-none items-center gap-2">
-          <span className="font-mono text-[11px] text-zinc-400">
+        <div className="flex flex-none items-center gap-1.5">
+          <span className="font-mono text-[10px] text-zinc-400">
             {ctxTokens ? fmtK(ctxTokens) : '—'}
           </span>
         <div className="relative flex-none">
           <button type="button" onClick={() => setCtxMenu((v) => !v)} disabled={!roots.length}
                   aria-label={`Model context: ${ctxTitle}`} title={ctxTitle}
-                  className="relative flex h-7 w-7 items-center justify-center rounded-full disabled:opacity-40"
-                  style={{ background: `conic-gradient(#ffffff ${ctxPct}%, rgba(255,255,255,0.14) 0)` }}>
-            <span aria-hidden className="absolute inset-[2.5px] rounded-full bg-surface-1" />
+                  className="relative flex h-7 w-7 items-center justify-center rounded-full border border-white/10 bg-white/5 disabled:opacity-40 transition-colors duration-150 hover:bg-white/10">
+            {/* A grey ring with a white arc: the arc's sweep is the share of
+                the context window already spent. No measurement yet, the
+                ring is plain grey — an empty arc, not a gauge icon. */}
+            <svg viewBox="0 0 24 24" className="h-[21px] w-[21px]" aria-hidden>
+              <circle cx="12" cy="12" r="9" fill="none"
+                      stroke="rgba(255,255,255,0.20)" strokeWidth="2.6" />
+              {ctx.cap && ctxPct > 0 && (
+                <circle cx="12" cy="12" r="9" fill="none"
+                        stroke="#ffffff" strokeWidth="2.6" strokeLinecap="round"
+                        strokeDasharray="56.55"
+                        strokeDashoffset={56.55 * (1 - Math.min(100, ctxPct) / 100)}
+                        transform="rotate(-90 12 12)" />
+              )}
+            </svg>
           </button>
           {ctxMenu && (
             <div role="menu" aria-label="Model context"
@@ -1141,11 +1315,20 @@ function StudioShell({ sid, onSwitch }: { sid: string; onSwitch: (s: string) => 
             </div>
           )}
         </div>
+        {/* The dock-side toggle lived only in the hidden sessions rail
+            (SHOW_SESSIONS=false), so the persisted side could never be
+            changed from the UI. It sits beside the panel toggle now. */}
+        <button type="button" onClick={toggleDockSide}
+                aria-label="Toggle dock side" aria-pressed={dockSide}
+                title={dockSide ? 'Dock is on the right — move it to the bottom' : 'Dock is at the bottom — move it to the right'}
+                className="flex h-7 w-7 flex-none items-center justify-center rounded-md border border-white/10 bg-white/5 text-zinc-300 transition-colors duration-150 hover:bg-white/10 hover:text-zinc-100">
+          {dockSide ? <PanelBottomOpen size={14} /> : <PanelRightOpen size={14} />}
+        </button>
         <button type="button" onClick={togglePanel} disabled={!roots.length}
                 aria-label={panelOpen ? 'Close panel' : 'Open panel'}
                 title={panelOpen ? 'Close panel' : 'Open panel'}
                 aria-expanded={panelOpen}
-                className="flex h-7 w-7 flex-none items-center justify-center rounded-full border border-glass-border bg-surface-1 text-zinc-400 transition-colors hover:border-white/20 hover:text-zinc-200 disabled:opacity-40">
+                className="flex h-7 w-7 flex-none items-center justify-center rounded-md border border-white/10 bg-white/5 text-zinc-300 transition-colors duration-150 hover:bg-white/10 hover:text-zinc-100 disabled:opacity-40">
           {panelOpen ? <PanelRightClose size={14} /> : <PanelRightOpen size={14} />}
         </button>
         </div>
@@ -1220,13 +1403,25 @@ function StudioShell({ sid, onSwitch }: { sid: string; onSwitch: (s: string) => 
           <AgentPanel sid={sid} activePath={active}
                       activeText={activeBuf?.text || ''} openFiles={openPaths}
                       onOpenPath={openForReview}
+                      insertRequest={insertReq}
+                      onOpenInExplorer={(p) => {
+                        if (p) {
+                          // The file API speaks <root>/relative vocabulary;
+                          // a bare nested path ("backend/main.py") 403s.
+                          // Prefix the first root when the first segment is
+                          // not already a root name.
+                          const first = p.split(/[\\/]/)[0];
+                          const known = roots.some((r) => r.name === first);
+                          setPreviewPath(known || !roots.length ? p : `${roots[0].name}/${p}`);
+                        }
+                        openPanel('explorer');
+                      }}
                       onPending={notePending}
 
                       onChanges={showChanges}
                       roots={roots}
                       onAddFolder={addFolderHere}
                       onContext={onContext}
-                      onGit={() => openPanel('git')}
                       onBrowseDisk={() => setPickerOpen(true)}
                       projects={projects}
                       onOpenProject={(p) => void openProject(p)}
@@ -1272,23 +1467,20 @@ function StudioShell({ sid, onSwitch }: { sid: string; onSwitch: (s: string) => 
                 <div key={p}
                      role="tab" aria-selected={active === p}
                      className={
-                       'group flex max-w-[220px] flex-none cursor-pointer items-center gap-1 border-t-2 border-t-transparent border-r border-glass-border px-2 py-1.5 text-[12px] '
-                       + (active === p
-                         ? 'border-t-2 border-t-accent bg-void text-zinc-100'
-                         : 'text-zinc-muted hover:bg-white/5')
+                       'group ide-tab cursor-pointer max-w-[220px] ' + (active === p ? 'active' : '')
                      }>
                   <button type="button" onClick={() => setActive(p)}
                           onDoubleClick={() => setBuffers((bb) => ({ ...bb, [p]: { ...bb[p], preview: false } }))}
                           className="min-w-0 truncate"
                           title={p}
                           aria-label={`Focus ${p}`}>
-                    <span className={b?.preview ? 'italic' : ''}>{b?.name || BASENAME(p)}</span>
-                    {isDirty && <span className="ml-1 text-zinc-400" title="unsaved">●</span>}
+                    <span className={b?.preview ? 'italic text-zinc-400' : 'text-zinc-200'}>{b?.name || BASENAME(p)}</span>
+                    {isDirty && <span className="ml-1 text-accent" title="unsaved">●</span>}
                   </button>
                   <button type="button"
                           onClick={() => closeTab(p)}
                           aria-label={`Close ${p}`}
-                          className="flex h-5 w-5 flex-none items-center justify-center rounded text-zinc-muted opacity-50 hover:bg-white/10 hover:opacity-100"><X size={11} /></button>
+                          className="ide-tab-close -m-1 flex h-6 w-6 flex-none items-center justify-center"><X size={10} /></button>
                 </div>
               );
             })}
@@ -1296,7 +1488,7 @@ function StudioShell({ sid, onSwitch }: { sid: string; onSwitch: (s: string) => 
               /* The workbench's own empty state below is the action; a second
                  clickable "open one" up here was the same invitation twice,
                  60px apart. */
-              <span className="px-3 py-1.5 text-[11px] text-zinc-muted">no file open</span>
+              <span className="px-3 py-1 text-[10px] ide-dim">no file open</span>
             )}
           </div>
 
@@ -1343,15 +1535,15 @@ function StudioShell({ sid, onSwitch }: { sid: string; onSwitch: (s: string) => 
                  hunk; `source` is the ordinary editor. Both are the file you
                  have open — the mode decides what you are looking AT, not what
                  is loaded. */
-              <div className="flex flex-none items-center gap-2 border-b border-glass-border bg-surface-0 px-2 py-1 text-[11px]">
+              <div className="flex flex-none items-center gap-2 border-b border-glass-border bg-surface-0 px-2 py-1 text-[10px] ide-mono">
                 <div role="group" aria-label="Editor view"
-                     className="flex items-center gap-0.5 rounded-md border border-glass-border p-0.5">
+                     className="flex items-center gap-0.5 rounded-sm border border-glass-border p-0.5">
                   <button type="button" aria-pressed={activeBuf.mode === 'source'}
                           onClick={() => setBuffers((b) => ({ ...b, [active]:
                             { ...b[active], mode: 'source' } }))}
-                          className={'rounded-md px-1.5 py-0.5 '
+                          className={'rounded-sm px-1.5 py-0.5 '
                             + (activeBuf.mode === 'source'
-                              ? 'bg-white/10 text-zinc-100' : 'text-zinc-muted hover:bg-white/5')}>
+                              ? 'bg-accent/10 text-accent' : 'text-zinc-400 hover:bg-white/5 hover:text-zinc-200')}>
                     source
                   </button>
                   <button type="button" aria-pressed={activeBuf.mode === 'review'}
@@ -1364,9 +1556,9 @@ function StudioShell({ sid, onSwitch }: { sid: string; onSwitch: (s: string) => 
                               { ...b[active], mode: 'review' } }));
                             void refreshReview(active);
                           }}
-                          className={'rounded-md px-1.5 py-0.5 '
+                          className={'rounded-sm px-1.5 py-0.5 '
                             + (activeBuf.mode === 'review'
-                              ? 'bg-white/10 text-zinc-100' : 'text-zinc-muted hover:bg-white/5')
+                              ? 'bg-accent/10 text-accent' : 'text-zinc-400 hover:bg-white/5 hover:text-zinc-200')
                             + ' disabled:opacity-40'}>
                     review{activeBuf.hunks.length ? ` ·${activeBuf.hunks.length}` : ''}
                   </button>
@@ -1387,7 +1579,7 @@ function StudioShell({ sid, onSwitch }: { sid: string; onSwitch: (s: string) => 
                     hunk · Shift+F8 previous · Esc source" and "vs the stored
                     baseline") were half its width, permanently. Same facts,
                     now on hover. */}
-                <span className="ml-auto min-w-0 truncate text-[11px] text-zinc-muted"
+                <span className="ml-auto min-w-0 truncate text-[10px] ide-dim"
                       title={activeBuf.mode === 'review'
                         ? `${activeBuf.path}\nCompares against the stored baseline.\nF8 next hunk · Shift+F8 previous · Esc source`
                         : activeBuf.path}>
@@ -1459,11 +1651,20 @@ function StudioShell({ sid, onSwitch }: { sid: string; onSwitch: (s: string) => 
                     body={activeBuf.text}
                     lang={activeBuf.lang}
                     path={activeBuf.path}
+                    fontFamily={STUDIO_FONT}
                     ariaLabel={`Editor for ${activeBuf.path}`}
                     onChange={(v) => type(v)}
-                    onCursor={(info) => setCursor({ line: info.line, col: info.col })}
+                    onCursor={(info) => {
+                      setCursor({ line: info.line, col: info.col });
+                      noteSelection('editor', activeBuf.path, activeBuf.text, info);
+                    }}
                     onHandle={(h) => { edRef.current = h; }}
                   />
+                  {selInfo?.source === 'editor' && (
+                    <SelectionPopup info={selInfo} value={selQuery}
+                                    onChange={setSelQuery} onSubmit={submitSelection}
+                                    onClose={() => { setSelInfo(null); setSelQuery(''); }} />
+                  )}
                 </div>
               )
             ) : (!activeBuf && (
@@ -1528,16 +1729,14 @@ function StudioShell({ sid, onSwitch }: { sid: string; onSwitch: (s: string) => 
                 const on = drawerKey === t.key;
                 return (
                   <div key={t.key}
-                       className={'group flex flex-none items-center gap-1.5 rounded-lg px-2.5 py-[6px] text-[12px] transition-colors '
-                         + (on ? 'bg-white/[0.06] font-semibold text-zinc-100'
-                               : 'text-zinc-400 hover:bg-white/5 hover:text-zinc-200')}>
+                       className={'group ide-tab ' + (on ? 'active font-semibold' : '')}>
                     <button type="button" onClick={() => { setDrawerKey(t.key); setDrawer(id); }} className="flex items-center gap-1.5">
-                      <span className={on ? 'text-accent' : 'text-zinc-muted'}>{DRAWER_ICON[id]}</span>
+                      <span className={on ? 'text-accent' : 'text-zinc-400'}>{DRAWER_ICON[id]}</span>
                       <span className="whitespace-nowrap">{DRAWER_LABEL[id]}</span>
                     </button>
                     <button type="button" aria-label={`Close ${DRAWER_LABEL[id]} tab`}
                             onClick={() => closePanelTab(t.key)}
-                            className="flex h-4 w-4 items-center justify-center rounded text-zinc-500 opacity-0 transition hover:bg-white/10 hover:text-danger group-hover:opacity-100 group-focus-within:opacity-100 focus-visible:opacity-100">
+                            className="ide-tab-close">
                       <X size={10} />
                     </button>
                   </div>
@@ -1545,28 +1744,69 @@ function StudioShell({ sid, onSwitch }: { sid: string; onSwitch: (s: string) => 
               })}
               <button type="button" onClick={() => setPanelMenu((v) => !v)}
                       aria-label="Open a panel tab" title="Open a panel tab"
-                      className="flex h-6 w-6 flex-none items-center justify-center rounded-md text-zinc-400 transition-colors hover:bg-white/5 hover:text-zinc-100">
-                <Plus size={13} />
+                      className="flex h-5 w-5 flex-none items-center justify-center rounded-sm text-zinc-400 transition-colors duration-150 hover:bg-white/5 hover:text-zinc-200">
+                <Plus size={11} />
+              </button>
+              {/* The typed-path row's only opener. `adding` was set true
+                  nowhere, so the input under this header was dead UI: the
+                  OS picker covered opening, but typing a path (and, in the
+                  same strip, removing a folder) had no way in. */}
+              <button type="button" onClick={() => setAdding((v) => !v)}
+                      aria-label="Type a folder path" aria-pressed={adding}
+                      title="Type a folder path to add beside the current folders"
+                      className="flex h-5 w-5 flex-none items-center justify-center rounded-sm text-zinc-400 transition-colors duration-150 hover:bg-white/5 hover:text-zinc-200">
+                <FolderOpen size={11} />
               </button>
             </div>
             {adding && (
-              <div className="flex flex-none items-center gap-1.5 border-b border-glass-border px-2.5 py-2">
-                <input
-                  autoFocus
-                  value={folderPath}
-                  onChange={(e) => setFolderPath(e.target.value)}
-                  onKeyDown={(e) => {
-                    if (e.key === 'Enter') void addFolder();
-                    if (e.key === 'Escape') { setAdding(false); setFolderPath(''); }
-                  }}
-                  placeholder="C:\\dev\\my-repo"
-                  aria-label="Folder to open in this session"
-                  className="min-w-0 flex-1 rounded-md border border-glass-border bg-black/40 px-2 py-1.5 text-xs text-zinc-100 outline-none transition-colors focus:border-white/20"
-                />
-                <button type="button" onClick={() => void addFolder()}
-                        className="rounded-md bg-zinc-100 px-3.5 py-1.5 text-xs font-bold text-[#161616] transition-colors hover:brightness-110">
-                  Open
-                </button>
+              <div className="flex flex-none flex-col gap-1 border-b border-glass-border px-2 py-1.5">
+                <div className="flex items-center gap-1">
+                  <input
+                    autoFocus
+                    value={folderPath}
+                    onChange={(e) => setFolderPath(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') void addFolder();
+                      if (e.key === 'Escape') { setAdding(false); setFolderPath(''); }
+                    }}
+                    placeholder="C:\\dev\\my-repo"
+                    aria-label="Folder to open in this session"
+                    className="min-w-0 flex-1 rounded-sm border border-glass-border bg-black/40 px-2 py-1 text-[11px] text-zinc-100 outline-none transition-colors duration-150 ide-focus focus:border-accent/50"
+                  />
+                  <button type="button" onClick={() => void addFolder()}
+                          className="rounded-sm border border-transparent bg-white/5 px-2 py-1 text-[11px] font-medium text-zinc-200 transition-colors duration-150 hover:bg-white/10 hover:text-zinc-100">
+                    Open
+                  </button>
+                </div>
+                {/* The session's folders, removable here: adding is now
+                    append-only, so this strip is also where a folder comes
+                    OFF the session. The server drops the pending marks on
+                    removal (client paths re-index), so re-read them. */}
+                {roots.length > 0 && (
+                  <div className="flex flex-wrap items-center gap-1">
+                    <span className="text-[10px] uppercase tracking-[0.12em] text-zinc-400">in this session</span>
+                    {roots.map((r) => (
+                      <span key={r.path}
+                            className="flex items-center gap-1 rounded-md border border-white/10 bg-white/5 px-1.5 py-0.5 text-[11px] text-zinc-200"
+                            title={r.path}>
+                        <span className="max-w-[140px] truncate">{r.name}</span>
+                        <button type="button"
+                                aria-label={`Remove ${r.name} from this session`}
+                                title={`Remove ${r.name} from this session (the folder itself is untouched)`}
+                                onClick={() => {
+                                  void ws.removeFolder(r.path).then((err) => {
+                                    setStatus(err || `closed ${r.name}`);
+                                    void loadPending();
+                                    void sessions.reload();
+                                  });
+                                }}
+                                className="flex h-4 w-4 flex-none items-center justify-center rounded-sm text-zinc-400 transition-colors hover:bg-white/10 hover:text-zinc-100">
+                          <X size={10} />
+                        </button>
+                      </span>
+                    ))}
+                  </div>
+                )}
               </div>
             )}
             <>
@@ -1596,13 +1836,18 @@ function StudioShell({ sid, onSwitch }: { sid: string; onSwitch: (s: string) => 
                         <button type="button" onClick={() => setPreviewMd((v) => !v)}
                                 title={previewMd ? 'Show source' : 'Render Markdown'}
                                 aria-label={previewMd ? 'Show source' : 'Render Markdown'}
-                                className="flex h-5 w-5 flex-none items-center justify-center rounded text-zinc-400 hover:bg-white/5 hover:text-zinc-100">
+                                className="flex h-6 w-6 flex-none items-center justify-center rounded text-zinc-400 hover:bg-white/5 hover:text-zinc-100">
                           {previewMd ? <Code2 size={12} /> : <Eye size={12} />}
                         </button>
                       )}
+                      <button type="button" aria-label="Open in editor" title="Open in editor (full workbench)"
+                              onClick={() => { void openPath(previewPath, true, true); setShowWorkbench(true); }}
+                              className="flex h-6 w-6 flex-none items-center justify-center rounded text-zinc-400 hover:bg-white/5 hover:text-zinc-100">
+                        <Maximize2 size={12} />
+                      </button>
                       <button type="button" aria-label="Close preview" title="Close preview"
                               onClick={() => setPreviewPath('')}
-                              className="flex h-5 w-5 flex-none items-center justify-center rounded text-zinc-500 hover:bg-white/5 hover:text-zinc-200">
+                              className="flex h-5 w-5 flex-none items-center justify-center rounded text-zinc-400 hover:bg-white/5 hover:text-zinc-200">
                         <X size={12} />
                       </button>
                     </div>
@@ -1614,14 +1859,21 @@ function StudioShell({ sid, onSwitch }: { sid: string; onSwitch: (s: string) => 
                         <div className="relative min-h-0 flex-1">
                           <MonacoEditor body={previewText} lang={langFor(previewPath)}
                                         path={previewPath}
+                                        fontFamily={STUDIO_FONT}
                                         ariaLabel={`Preview of ${previewPath}`}
-                                        dense
-                                        onChange={() => {}} onCursor={() => {}}
+                                        dense wrap
+                                        onChange={() => {}}
+                                        onCursor={(info) => noteSelection('preview', previewPath, previewText, info)}
                                         onHandle={() => {}} />
+                          {selInfo?.source === 'preview' && (
+                            <SelectionPopup info={selInfo} value={selQuery}
+                                            onChange={setSelQuery} onSubmit={submitSelection}
+                                            onClose={() => { setSelInfo(null); setSelQuery(''); }} />
+                          )}
                         </div>
                       )
                     ) : (
-                      <p className="p-3 text-[12px] text-zinc-500">loading…</p>
+                      <p className="p-3 text-[12px] text-zinc-400">loading…</p>
                     )}
                     </div>
                   </>
@@ -1661,7 +1913,14 @@ function StudioShell({ sid, onSwitch }: { sid: string; onSwitch: (s: string) => 
               <div className="flex min-h-0 flex-1 flex-col">
                 <Dock sid={sid} roots={roots} tab={dockTab} setTab={setDockTab}
                       open={true}
-                      setOpen={(v) => { if (!v) closePanelTab('terminal'); }}
+                      setOpen={(v) => {
+                        if (v) return;
+                        // closePanelTab takes a tab KEY ('terminal-3'), not a
+                        // panel id — passing 'terminal' matched nothing and
+                        // the panel could not close this way.
+                        const tk = openPanels.find((t) => t.id === 'terminal');
+                        if (tk) closePanelTab(tk.key);
+                      }}
                       buffers={buffers} runs={runs.runs}
                       height={dockHeight} setHeight={setDockHeight}
                       side={false}
@@ -1756,10 +2015,10 @@ function StudioShell({ sid, onSwitch }: { sid: string; onSwitch: (s: string) => 
                       aria-pressed={drawer === a.id}
                       className={'flex w-full items-center gap-2.5 rounded-md px-3 py-2 text-left text-[13px] transition-colors hover:bg-white/5 '
                         + (drawer === a.id ? 'text-zinc-100' : 'text-zinc-300')}>
-                <span className="text-zinc-500">{a.icon}</span>
+                <span className="text-zinc-400">{a.icon}</span>
                 <span className="flex-1">{a.label}</span>
                 {a.key && (
-                  <kbd className="rounded border border-glass-border px-1.5 py-0.5 font-mono text-[10px] text-zinc-500">{a.key}</kbd>
+                  <kbd className="rounded border border-glass-border px-1.5 py-0.5 font-mono text-[10px] text-zinc-400">{a.key}</kbd>
                 )}
               </button>
             ))}
@@ -1836,16 +2095,14 @@ function ChangesList({ pending, busy, checkpoints, onReload, onOpen, onApply,
         <button type="button" onClick={onReload}
                 aria-label="Re-read the unreviewed changes"
                 title="Re-read the unreviewed changes"
-                className="flex h-6 w-6 flex-none items-center justify-center rounded-md text-zinc-500 transition-colors hover:bg-white/5 hover:text-zinc-100">
+                className="flex h-6 w-6 flex-none items-center justify-center rounded-md text-zinc-400 transition-colors hover:bg-white/5 hover:text-zinc-100">
           <RefreshCw size={12} />
         </button>
       </div>
       <div className="min-h-0 flex-1 overflow-auto px-1.5 pb-2">
         {!rows.length && (
-          <p className="px-2 py-1.5 text-[11px] leading-relaxed text-zinc-muted">
-            Nothing pending. Agent writes appear here until you keep or revert
-            each hunk.
-          </p>
+          <Empty icon={<FileDiff size={28} />} title="Nothing pending"
+                 sub="Agent writes appear here until you keep or revert each hunk." />
         )}
         {groups.map((g) => (
           <div key={g.key} className="mb-2.5">
@@ -2025,6 +2282,8 @@ export default function Studio() {
      which is the class of silent cross-project write this surface exists to
      stop. Keying the shell on the id makes the switch a remount. */
   const [sid, setSid] = useState(() => studioSid());
+  const ws = useStudioWorkspace(sid);
+  const sessions = useStudioSessions(sid);
   if (loading) {
     return (
       <div className="h-full flex-1 overflow-auto p-4">
@@ -2040,7 +2299,7 @@ export default function Studio() {
     );
   }
   return (
-    <StudioShell key={sid} sid={sid}
+    <StudioShell key={sid} sid={sid} ws={ws} sessions={sessions}
                  onSwitch={(next) => {
                    if (!setStoredStudioSid(next)) return;
                    setSid(next);

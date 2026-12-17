@@ -1,6 +1,8 @@
+import { FolderOpen } from 'lucide-react';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { api, type StudioSearchMatch } from '../../api';
 import { Label } from './chrome';
+import { Btn, Empty, Input, StudioLoader } from './ui';
 
 /** Find in files, with expressions and a two-step replace.
  *
@@ -72,7 +74,11 @@ export function SearchReplace({ sid, roots, onOpenPath, onChanged }: {
   }, [query, regex, caseOn, glob, sid]);
 
   const doPreview = useCallback(async () => {
-    if (!hits.length || !repl.length && repl !== '') return;
+    /* An empty replacement is a deletion and stays allowed (the preview
+       button enables on hits alone). The old guard's second clause could
+       never fire — `!repl.length && repl !== ''` is false for every string
+       — so it only pretended to require non-empty text. */
+    if (!hits.length) return;
     setBusy(true);
     setError('');
     try {
@@ -130,16 +136,15 @@ export function SearchReplace({ sid, roots, onOpenPath, onChanged }: {
   return (
     <div className="flex min-h-0 flex-1 flex-col">
       <div className="flex flex-none gap-1 px-2 py-1.5">
-        <input value={query}
+        <Input value={query}
                onChange={(e) => setQuery(e.target.value)}
                onKeyDown={(e) => { if (e.key === 'Enter') void find(); }}
                placeholder={regex ? 'regular expression' : 'text in any folder here'}
-               aria-label="Search the workspace"
-               className="min-w-0 flex-1 rounded-md border border-glass-border bg-surface-1 px-1.5 py-1 text-[12px] outline-none" />
-        <button type="button" onClick={() => void find()} disabled={busy}
-                className="rounded-md border border-glass-border px-1.5 text-[11px] text-zinc-200 disabled:opacity-40">
-          {busy ? '…' : 'find'}
-        </button>
+               ariaLabel="Search the workspace"
+               mono />
+        <Btn variant="outline" size="sm" disabled={busy} onClick={() => void find()}>
+          {busy ? <StudioLoader size={10} /> : 'find'}
+        </Btn>
         <button type="button" aria-pressed={showReplace}
                 aria-label="Show the replace controls"
                 onClick={() => setShowReplace((v) => !v)}
@@ -163,21 +168,19 @@ export function SearchReplace({ sid, roots, onOpenPath, onChanged }: {
 
       {showReplace && (
         <div className="flex flex-none gap-1 px-2 pb-1.5">
-          <input value={repl} onChange={(e) => setRepl(e.target.value)}
+          <Input value={repl} onChange={(e) => setRepl(e.target.value)}
                  placeholder={regex ? 'replacement — \\1 back-references work' : 'replacement'}
-                 aria-label="Replacement text"
-                 className="min-w-0 flex-1 rounded-md border border-glass-border bg-surface-1 px-1.5 py-1 text-[12px] outline-none" />
-          <button type="button" disabled={!hits.length || busy}
-                  onClick={() => void doPreview()}
-                  className="rounded-md border border-glass-border px-1.5 text-[11px] text-zinc-200 hover:bg-white/5 disabled:opacity-40">
+                 ariaLabel="Replacement text"
+                 mono />
+          <Btn variant="outline" size="sm" disabled={!hits.length || busy} onClick={() => void doPreview()}>
             preview
-          </button>
+          </Btn>
         </div>
       )}
 
       {showReplace && preview && (
-        <div className="flex-none border-y border-glass-border bg-surface-0 px-2 py-1.5">
-          <p className="text-[12px] text-zinc-200">
+        <div className="flex-none border-y border-glass-border bg-surface-0 px-2 py-1">
+          <p className="font-mono text-[11px] text-zinc-200">
             {preview.count} occurrence(s) in {preview.files.length} file(s)
             {preview.refused.length
               ? ` · ${preview.refused.length} refused` : ''}
@@ -189,14 +192,12 @@ export function SearchReplace({ sid, roots, onOpenPath, onChanged }: {
             ))}
           </ul>
           <div className="mt-1.5 flex gap-2">
-            <button type="button" onClick={() => void doApply()} disabled={busy}
-                    className="rounded-md bg-zinc-100 px-3 py-0.5 text-xs font-bold text-[#161616] transition-colors hover:brightness-110 disabled:opacity-40">
+            <Btn variant="primary" size="sm" disabled={busy} onClick={() => void doApply()}>
               apply
-            </button>
-            <button type="button" onClick={() => setPreview(null)}
-                    className="rounded-md border border-glass-border px-2 py-0.5 text-[12px] text-zinc-300 hover:bg-white/5">
+            </Btn>
+            <Btn variant="ghost" size="sm" onClick={() => setPreview(null)}>
               cancel
-            </button>
+            </Btn>
             <span className="min-w-0 flex-1 self-center text-[11px] leading-snug text-zinc-muted">
               nothing has been written yet.
             </span>
@@ -212,14 +213,13 @@ export function SearchReplace({ sid, roots, onOpenPath, onChanged }: {
 
       <div className="min-h-0 flex-1 overflow-auto px-1 pb-2">
         {!roots.length && (
-          <p className="px-2 py-1 text-[12px] text-zinc-muted">
-            Nothing to search: this session holds no folders.
-          </p>
+          <Empty icon={<FolderOpen size={28} />} title="Nothing to search"
+                 sub="This session holds no folders yet. Add one from the Projects button so the agent has somewhere to read and write." />
         )}
         {!!roots.length && !query.trim() && !busy && (
           /* A blank column under two inputs reads as broken. One line says the
              scope and the gesture; it used to be four lines of instructions. */
-          <p className="px-2 py-1.5 text-[12px] text-zinc-muted">
+          <p className="px-2 py-1 font-mono text-[11px] text-zinc-muted">
             Search {roots.length} folder{roots.length === 1 ? '' : 's'} —
             Enter runs, a hit opens at that line.
           </p>
@@ -235,16 +235,16 @@ export function SearchReplace({ sid, roots, onOpenPath, onChanged }: {
             {list.map((h, i) => (
               <button key={`${h.line}:${i}`} type="button"
                       onClick={() => onOpenPath(path, h.line)}
-                      className="block w-full truncate rounded px-2 py-0.5 text-left text-[12px] text-zinc-300 hover:bg-white/5"
+                      className="block w-full truncate rounded-sm px-2 py-0.5 text-left font-mono text-[11px] text-zinc-200 hover:bg-white/5 transition-colors duration-150"
                       title={`${path}:${h.line}:${h.col} ${h.text}`}>
-                <span className="text-zinc-muted">{h.line}:{h.col}</span>
+                <span className="text-zinc-400 ide-mono">{h.line}:{h.col}</span>
                 {' '}{h.text.slice(0, 100)}
               </button>
             ))}
           </div>
         ))}
         {!!query.trim() && !hits.length && !busy && !error && (
-          <p className="px-2 py-1 text-[12px] text-zinc-muted">no matches</p>
+          <Empty title="No matches" sub={`No occurrences of “${query}” in the indexed folders.`} />
         )}
       </div>
     </div>

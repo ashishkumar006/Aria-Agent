@@ -984,6 +984,95 @@ def _strip_answer_envelope(text: str) -> str:
     return raw
 
 
+def _answer_defect(answer: str, looks_like_reasoning=None) -> str | None:
+    """Why a formatter answer is unusable, or None when it is fine.
+
+    Two live failures: the formatter wrote its planning as the answer
+    ("Here, I need to produce the opening orientation..."), and it produced
+    nothing at all, ending a run with several successful upstream nodes and
+    an empty reply. Pure, so the classification is testable without a model.
+    """
+    body = (answer or "").strip()
+    if not body:
+        return "empty"
+    if looks_like_reasoning is not None and looks_like_reasoning(body):
+        return "reads as reasoning, not an answer"
+    return None
+
+
+def _digest_upstream(resolved) -> str:
+    """A truthful short digest of what the upstream nodes actually produced.
+
+    Used only when the formatter produced nothing even after a retry: better
+    to show the first line of each completed result than an empty answer.
+    """
+    lines: list[str] = []
+    for r in resolved or []:
+        if not isinstance(r, dict):
+            continue
+        o = r.get("output")
+        if not isinstance(o, dict):
+            continue
+        for k in ("final_answer", "findings", "summary", "text", "content",
+                  "message"):
+            v = o.get(k)
+            if isinstance(v, str) and v.strip():
+                first = v.strip().splitlines()[0].strip()
+                lines.append("- " + first[:200])
+                break
+        else:
+            if o.get("tool_used"):
+                lines.append(f"- {o['tool_used']}: completed")
+    if not lines:
+        return ("I could not compose a final answer for this request. "
+                "See the run log for the per-node detail.")
+    return ("I could not compose a final answer, but these steps "
+            "completed:\n" + "\n".join(lines[:8]))
+
+
+async def _final_answer_guard(skill, out: dict, rendered: str, session_id,
+                              resolved) -> dict:
+    """Keep the formatter's answer an ANSWER: one retry, then a digest."""
+    if isinstance(out.get("a2ui"), dict):
+        # An A2UI surface IS the answer for that turn - flow.py fences and
+        # validates it. final_answer is legitimately null beside it, so this
+        # must not be treated as an empty reply (doing so replaced the surface
+        # with the raw envelope and the console lost it).
+        return out
+    try:
+        from mcp_runner import _looks_like_reasoning
+    except Exception:  # noqa: BLE001 - guard must never break the run
+        _looks_like_reasoning = None
+    answer = _strip_answer_envelope(str(out.get("final_answer") or ""))
+    defect = _answer_defect(answer, _looks_like_reasoning)
+    if defect:
+        print(f"[skills] formatter: answer {defect}; asking once for the "
+              f"answer only")
+        try:
+            fix = LLM().chat(
+                prompt=(
+                    rendered + "\n\n---\n\nYour previous reply was "
+                    f"{defect}. Write ONLY the final answer for the user - no "
+                    "planning, no preamble, no restating the question, no "
+                    "notes to yourself. If you cannot answer, say plainly "
+                    "what could not be completed."),
+                agent=skill.name, session=session_id,
+                max_tokens=skill.max_tokens)
+            fixed = _strip_answer_envelope((fix.get("text") or "").strip())
+            if not _answer_defect(fixed, _looks_like_reasoning):
+                answer = fixed
+        except Exception as e:  # noqa: BLE001
+            print(f"[skills] formatter: retry failed "
+                  f"({type(e).__name__}: {e})")
+    if _answer_defect(answer, _looks_like_reasoning):
+        answer = _digest_upstream(resolved)
+    fixed_out = dict(out)
+    fixed_out["final_answer"] = answer
+    if defect:
+        fixed_out["answer_repaired"] = True
+    return fixed_out
+
+
 def _lenient_json(raw: str):
     """Parse a model's JSON object, tolerating literal newlines in strings.
 
@@ -2405,6 +2494,74 @@ _JSON_CONTRACT_SKILLS = frozenset({"planner", "researcher", "distiller",
                                    "formatter", "coder", "action"})
 
 
+def _strip_code_fences(code: str) -> str:
+    """Unwrap a markdown-fenced snippet (```python … ```) to bare source.
+
+    Models routinely hand the script back fenced even inside a JSON string
+    value; executed verbatim the fence is a SyntaxError on line 1 and the
+    sandbox reports a code failure for code that was fine.
+    """
+    s = str(code or "").strip()
+    if not s.startswith("```"):
+        return s
+    lines = s.splitlines()[1:]          # drop the opening fence line
+    if lines and lines[-1].strip().startswith("```"):
+        lines = lines[:-1]              # drop the closing fence
+    return "\n".join(lines).strip()
+
+
+#: Openers of documents that are never Python, whatever key they arrived under.
+_NON_PYTHON_DOC_PREFIXES = ("\\documentclass", "\\begin{", "\\usepackage",
+                            "<?xml", "<!doctype", "<html")
+
+_PY_LINE_PREFIXES = ("import ", "from ", "def ", "class ", "print(",
+                     "return", "if ", "elif ", "else:", "for ", "while ",
+                     "try:", "except", "with ", "assert ", "raise ",
+                     "async def", "global ", "del ")
+
+
+def _plausible_python(code: str, *, strict: bool = False) -> bool:
+    """Could this string be a Python program the sandbox should run?
+
+    The extractor's job is not scripting taste, it is refusing strings that
+    are not attempts at Python at all. Observed live, each of these was fed
+    to the interpreter as "code": a bare tool name (`list_dir` -> NameError),
+    a formatter's prose answer (SyntaxError), and a whole LaTeX document
+    (`\\documentclass` -> SyntaxError). A genuine coder snippet WITH a syntax
+    error still passes — its first lines look like Python — so the sandbox
+    traceback that drives the recovery fix is preserved.
+    """
+    s = str(code or "").strip()
+    if not s:
+        return False
+    if s.lower().startswith(_NON_PYTHON_DOC_PREFIXES):
+        return False
+    try:
+        compile(s, "<code>", "exec")
+    except SyntaxError:
+        if strict:
+            # Unknown-key fallback candidates must actually compile. Prose
+            # tool narration with embedded fragments ("list_dir() -> count=…;
+            # create_file(import sys…") passes the marker heuristic below —
+            # observed live being forwarded to the sandbox as a program.
+            return False
+        if s.startswith("\\"):
+            return False
+        lines = [ln.strip() for ln in s.splitlines() if ln.strip()][:8]
+        return any(ln.startswith(_PY_LINE_PREFIXES)
+                   or re.match(r"^[A-Za-z_][\w.\[\]]*\s*=(?!=)", ln)
+                   for ln in lines)
+    # It compiles. Reject no-op shapes that cannot be a program anyone meant
+    # to run: a bare name/attribute (`list_dir`) does nothing but raise
+    # NameError, and a bare string literal on one line is a docstring, not code.
+    if "\n" not in s:
+        if re.fullmatch(r"[A-Za-z_][\w.]*", s):
+            return False
+        if s[0] in "\"'":
+            return False
+    return True
+
+
 def _coder_code_from_output(out: dict) -> str:
     """The code a coder node produced, whatever key the model used.
 
@@ -2413,15 +2570,38 @@ def _coder_code_from_output(out: dict) -> str:
     "analyze_csv_py"). The sandbox reads only "code", so a recoverable shape
     became a hard "no code in upstream coder output" failure (observed live:
     the code was right there under `script`/`analyze_csv_py`). Accept the known
-    aliases, then any `*_py` / code-ish key, then the longest string value.
+    aliases, then any `*_py` / code-ish key, then the longest string value —
+    but every candidate is fence-stripped and must look like Python
+    (`_plausible_python`), so a tool-call dict, a prose answer, or a LaTeX
+    document handed over as "code" yields "" (no code) instead of a garbage
+    execution the sandbox then fails on.
     """
     if not isinstance(out, dict):
         return ""
+
+    def _cand(v, *, strict: bool = False) -> str:
+        if isinstance(v, dict) and v.get("artifact"):
+            # A spilled field (handle + preview) instead of the string — the
+            # full text is one store read away. Belt-and-braces alongside the
+            # no-mutation fix in _inputs_block: an extractor must never come
+            # back empty for code that exists.
+            try:
+                blob = artifacts_svc.get_bytes(str(v["artifact"]))
+                return _cand(blob.decode("utf-8", errors="replace"),
+                             strict=strict)
+            except Exception:
+                return ""
+        if isinstance(v, str) and v.strip():
+            c = _strip_code_fences(v)
+            if _plausible_python(c, strict=strict):
+                return c
+        return ""
+
     for k in ("code", "script", "script_content", "source", "content",
               "main", "program"):
-        v = out.get(k)
-        if isinstance(v, str) and v.strip():
-            return v
+        got = _cand(out.get(k))
+        if got:
+            return got
     for k, v in out.items():
         kl = str(k).lower()
         if not (isinstance(v, str) and v.strip()):
@@ -2432,12 +2612,82 @@ def _coder_code_from_output(out: dict) -> str:
                 or kl.endswith("code") or kl.endswith("_code")
                 or kl.startswith("script") or kl.endswith("_script")
                 or kl in ("source", "content", "main", "program")):
-            return v
-    best = ""
-    for v in out.values():
-        if isinstance(v, str) and v.strip() and len(v) > len(best):
-            best = v
-    return best
+            got = _cand(v)
+            if got:
+                return got
+    # Last resort: the longest string that is plausibly Python. (Was: the
+    # longest string, full stop — which is how "list_dir" and formatter prose
+    # became programs.) Strict here: an unknown key's value must compile —
+    # broken-code tolerance is earned only by an explicit code-ish key.
+    strs = [v for v in out.values()
+            if isinstance(v, str) and v.strip()]
+    for v in sorted(strs, key=len, reverse=True):
+        got = _cand(v, strict=True)
+        if got:
+            return got
+    return ""
+
+
+def _coder_file_code(out: dict, roots=None) -> str:
+    """Load the code from a `.py` file the coder named in its output.
+
+    The coder's agentic mode legitimately ends with a receipt —
+    `{"path": "reverse_array.py", "ok": true}` — instead of inline code.
+    When its downstream is the sandbox, the handoff should be the file it
+    actually created, not a "no code" failure. Only bare path-shaped values
+    (no prose, no whitespace) are considered, only `.py` files, and the
+    resolved path must stay inside one of `roots` (the project, by default)
+    — a coder output must not be able to aim the sandbox at an arbitrary
+    file on the machine via `../../` or an absolute path elsewhere.
+    """
+    if not isinstance(out, dict):
+        return ""
+    root_list = [Path(r) for r in (roots if roots is not None
+                                   else (ROOT, ROOT / "state" / "code_workspace"))]
+    resolved_roots = []
+    for r in root_list:
+        try:
+            resolved_roots.append(r.resolve())
+        except OSError:
+            continue
+
+    def _try(s: str) -> str:
+        p = Path(s)
+        bases = [p] if p.is_absolute() else [r / p for r in resolved_roots]
+        for cand in bases:
+            try:
+                rp = cand.resolve()
+            except OSError:
+                continue
+            if not any(rp == root or root in rp.parents
+                       for root in resolved_roots):
+                continue
+            if not rp.is_file():
+                continue
+            try:
+                text = rp.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                continue
+            if _plausible_python(text):
+                return text
+        return ""
+
+    preferred = ("path", "file", "filename", "script_file", "code_file",
+                 "filepath", "file_path")
+    ordered = [out[k] for k in preferred if k in out]
+    ordered += [v for k, v in out.items() if k not in preferred]
+    for v in ordered:
+        if not isinstance(v, str):
+            continue
+        s = v.strip().strip("\"'`")
+        if not s.lower().endswith(".py"):
+            continue
+        if any(c in s for c in " \t\r\n"):
+            continue
+        got = _try(s)
+        if got:
+            return got
+    return ""
 
 
 async def _repair_json_reply(skill: "Skill", rendered: str, previous: str,
@@ -2688,7 +2938,17 @@ def _inputs_block(resolved: list, _budget: int = 0, *,
         # it hand-built a FLAT dict that resolve_inputs cannot produce.
         target = item.get("output") if isinstance(item.get("output"), dict) \
             else None
-        fields = target if target is not None else item
+        # Copy the output dict before spilling into it: `target` is the LIVE
+        # AgentResult.output shared with the graph, and replacing a field in
+        # place (e.g. a coder's 8KB `code`) meant every LATER consumer saw
+        # the handle dict instead of the string — observed live twice: a
+        # sandbox_executor dispatched after an author had rendered reported
+        # "no code in upstream coder output" for code that extracts cleanly
+        # from the persisted node file. The spill is a prompt-rendering
+        # concern; it must never mutate the result other nodes read.
+        fields = dict(target) if target is not None else item
+        if target is not None:
+            item["output"] = fields
         for key, val in list(fields.items()):
             if not isinstance(val, str) or not val:
                 continue
@@ -4086,6 +4346,27 @@ _TOOL_CATALOG = {
             "required": ["artifact_id"],
         },
     },
+    "submit_code": {
+        "name": "submit_code",
+        "description": (
+            "Deliver the finished program for the sandbox handoff, exactly "
+            "as written. The orchestrator captures `code` verbatim from this "
+            "call and the sandbox_executor node runs it — structured "
+            "delivery, no text parsing. Include `why` (why this code) and "
+            "`read` (files/upstream material you based it on)."),
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "code": {"type": "string",
+                         "description": "The complete runnable Python program."},
+                "why": {"type": "string",
+                        "description": "Why this code exists / what it solves."},
+                "read": {"type": "array", "items": {"type": "string"},
+                         "description": "Files or upstream material this is based on."},
+            },
+            "required": ["code"],
+        },
+    },
     "web_search": {
         "name": "web_search",
         "description": "Search the web (gateway chain: Tavily, optional Brave, DuckDuckGo, Marginalia). Hard-capped at 5 results.",
@@ -5278,7 +5559,9 @@ _TOOL_CATALOG = {
 # tools into it would break that invariant (tests/test_mcp_tool_reachability).
 # `tool_payload` consults both, so `tools_allowed` remains the one grant
 # mechanism; local calls are answered by `local_tools.dispatch` through the
-# extra_dispatch hook.
+# extra_dispatch hook. Their schemas live ONLY in `local_tools.SCHEMAS` -
+# `tests/test_app_tool_schema_parity.py` fails if an app tool is declared here
+# too and the copies differ.
 # ── Channel tool catalogue: GitHub / Notion / Telegram ──────────────────────
 # Thin forwarders to the gateway integrations (credentials never leave it).
 _TOOL_CATALOG.update({
@@ -5992,17 +6275,59 @@ policy_notes: list | None = None,
 
     if skill.name == "sandbox_executor":
         code = ""
+        _up_keys: list[str] = []
         for r in resolved:
             if r.get("kind") == "upstream" and isinstance(r.get("output"), dict):
-                code = _coder_code_from_output(r["output"]) or code
+                _up_keys += [str(k) for k in r["output"].keys()]
+                # Inline snippet first; then the file the coder created and
+                # named (its agentic receipt shape) — both are the same
+                # handoff, the second just reads it off disk.
+                code = (_coder_code_from_output(r["output"])
+                        or _coder_file_code(r["output"]) or code)
         if not code:
+            _keys_note = ""
+            if _up_keys:
+                _keys_note = (" (upstream coder returned keys: "
+                              + ", ".join(sorted(set(_up_keys))[:12]) + ")")
             return AgentResult(
                 success=False, agent_name=skill.name,
-                error="no code in upstream coder output",
+                error="no code in upstream coder output" + _keys_note,
                 elapsed_s=time.time() - started,
             ), rendered
         from sandbox import run_python
-        out = run_python(code)
+        # Persist written files so a reported path stays openable: the temp
+        # cwd is deleted on return, and the agent otherwise prints a dead path.
+        _persist = (ROOT / "state" / "sandbox_out" / str(session_id)
+                    / time.strftime("%Y%m%d-%H%M%S"))
+        out = run_python(code, persist_dir=_persist)
+        _sandbox_arts: list[str] = []
+        _sandbox_produced: list[dict] = []
+        try:
+            import artifacts as _art
+            _CT = {".py": "text/x-python", ".json": "application/json",
+                   ".csv": "text/csv", ".md": "text/markdown",
+                   ".txt": "text/plain", ".png": "image/png",
+                   ".jpg": "image/jpeg", ".pdf": "application/pdf",
+                   ".html": "text/html"}
+            for _f in (out.get("files_written") or []):
+                _fp = _f.get("path")
+                if not _fp or not Path(_fp).is_file():
+                    continue
+                _rel = _f.get("rel") or Path(_fp).name
+                _suf = Path(_fp).suffix.lower()
+                _aid = _art.put(Path(_fp).read_bytes(),
+                                content_type=_CT.get(_suf, "application/octet-stream"),
+                                source="sandbox", descriptor=_rel)
+                _f["artifact"] = _aid
+                _sandbox_arts.append(_aid)
+                _sandbox_produced.append({"artifact": _aid,
+                                          "filename": _rel,
+                                          "format": _suf.lstrip(".")})
+        except Exception as _e:  # noqa: BLE001 - never fail the run for this
+            print(f"[skills] sandbox: could not file outputs ({_e!r})")
+        if _sandbox_arts:
+            out["artifacts"] = _sandbox_arts
+            out["produced"] = _sandbox_produced
         # F7 FIX (restored): a wall-clock sandbox timeout is DETERMINISTIC —
         # the same code will time out on every retry/replan. Tag the error
         # so recovery.classify_failure treats it as environmental (skip)
@@ -6015,9 +6340,23 @@ policy_notes: list | None = None,
                        f"[deterministic-timeout]"),
                 elapsed_s=time.time() - started,
             ), rendered
+        # Surface WHY it failed on the result itself. An exit-1 sandbox used
+        # to carry error=None: the run log showed a bare "failed", and the
+        # recovery report (built from error_text) never told the recovery
+        # planner what the code actually did wrong. The last stderr line is
+        # the exception that ended it.
+        _sb_err = ""
+        if out["exit_code"] not in (0, None):
+            _tail = [ln for ln in (out.get("stderr") or "").splitlines()
+                     if ln.strip()]
+            _sb_err = f"sandbox exited {out['exit_code']}"
+            if _tail:
+                _sb_err += f": {_tail[-1].strip()[:240]}"
         return AgentResult(
             success=(out["exit_code"] == 0 and not out["timed_out"]),
             agent_name=skill.name, output=out,
+            artifacts=_sandbox_arts,
+            error=_sb_err or None,
             elapsed_s=time.time() - started,
         ), rendered
 
@@ -6070,7 +6409,7 @@ policy_notes: list | None = None,
             vision_provider_pin=_bmeta.get("vision_provider_pin"),
             max_steps_a11y=_int(_bmeta.get("max_steps_a11y", 12), 12, 1, 12),
             max_steps_vision=_int(_bmeta.get("max_steps_vision", 12), 12, 1, 12),
-            wall_clock_s=_float(_bmeta.get("wall_clock_s", 90.0), 90.0, 10.0, 600.0),
+            wall_clock_s=_float(_bmeta.get("wall_clock_s", 0.0), 0.0, 0.0, 600.0),
         )
         result = await sk.run(node_spec)
         if not result.elapsed_s:
@@ -6102,6 +6441,50 @@ policy_notes: list | None = None,
         _vmeta = (graph_nodes[node_id].get("metadata") or {})
         _raw_path = _vmeta.get("path") or (graph_nodes[node_id].get("inputs") or [""])[0]
         _goal = _vmeta.get("goal") or query or "Describe this image in detail."
+        # The planner wires vision to a HANDLE ("n:2", "art:...", "doc-...")
+        # as often as to a path; the suffix check then rejected it as
+        # `unsupported image type ''`. Resolve a handle to a concrete file:
+        # an upstream output's path/artefact first, else the raw string.
+        _img_suffixes = (".png", ".jpg", ".jpeg", ".gif", ".bmp", ".webp")
+        def _is_img(pth):
+            try:
+                q = _P(os.path.expanduser(str(pth)))
+                return q.is_file() and q.suffix.lower() in _img_suffixes
+            except Exception:
+                return False
+        if _raw_path and not _is_img(_raw_path):
+            _cands = [str(_raw_path)]
+            for _r in (resolved or []):
+                _o = _r.get("output") if isinstance(_r, dict) else None
+                if isinstance(_o, dict):
+                    for _k in ("path", "file", "image", "artifact",
+                               "filename", "document"):
+                        _v = _o.get(_k)
+                        if isinstance(_v, str) and _v.strip():
+                            _cands.append(_v.strip())
+            _chosen = next((c for c in _cands if _is_img(c)), "")
+            if not _chosen:
+                for c in _cands:
+                    if c.startswith(("art:", "doc-")):
+                        try:
+                            import artifacts as _art
+                            import tempfile as _tf
+                            _aid = c.split(":", 1)[1] if c.startswith("art:") else c
+                            _blob = _art.get_bytes(_aid)
+                            _ct = (getattr(_art.get_meta(_aid), "content_type", "") or "")
+                            _suf = {"image/png": ".png", "image/jpeg": ".jpg",
+                                    "image/gif": ".gif", "image/webp": ".webp",
+                                    "image/bmp": ".bmp"}.get(_ct, ".png")
+                            _fd, _tp = _tf.mkstemp(suffix=_suf); os.close(_fd)
+                            _P(_tp).write_bytes(_blob)
+                            _chosen = _tp
+                            break
+                        except Exception:
+                            continue
+            if _chosen:
+                print(f"[skills] vision_file: resolved {_raw_path!r} -> "
+                      f"{_chosen!r}")
+                _raw_path = _chosen
         _img_err = None
         _data_url = None
         try:
@@ -6273,75 +6656,6 @@ policy_notes: list | None = None,
             elapsed_s=time.time() - started,
         ), rendered
 
-    if skill.name == "app_builder":
-        # Deterministic section node: the app builder already is the agent
-        # for app design. Wrapping it in a second LLM call would add latency
-        # without adding capability; the DAG still owns the run, the trace,
-        # the skill grant and the persistence step.
-        meta = graph_nodes[node_id].get("metadata") or {}
-        description = str(meta.get("description") or query or "").strip()
-        mode = str(meta.get("mode") or "build").strip().lower()
-        try:
-            import agent_server as _srv
-            import apps as _apps
-            if mode in ("action", "refresh"):
-                existing = meta.get("existing")
-                event = meta.get("event") if mode == "action" else None
-                if not isinstance(existing, dict):
-                    raise ValueError("this mode needs an existing app")
-                if mode == "action" and not isinstance(event, dict):
-                    raise ValueError("an app action needs an event")
-                updated = await _srv._app_builder_generate(
-                    str(existing.get("description") or existing.get("name") or description),
-                    existing=existing, event=event, mode=mode)
-                saved = _apps.save_a2ui_surface(
-                    str(existing.get("id") or ""), updated["surface"],
-                    updated.get("state"), event)
-                if saved is None:
-                    raise ValueError("app disappeared while the action ran")
-                # A refresh/action may refine identity. parse_reply inherits
-                # the existing values, so persist only what actually changed;
-                # an invalid schedule must not undo a surface that already saved.
-                _meta = {k: updated.get(k)
-                         for k in ("name", "description", "schedule",
-                                   "refresh_prompt")
-                         if updated.get(k) is not None
-                         and updated.get(k) != existing.get(k)}
-                if _meta:
-                    try:
-                        _apps.update_app_meta(str(saved.get("id")), **_meta)
-                    except ValueError:
-                        pass
-                output = {
-                    "app_id": saved.get("id"),
-                    "kind": "a2ui",
-                    "mode": mode,
-                    "action": event.get("action") if event else None,
-                    "surface_components": len(
-                        (saved.get("surface") or {}).get("components") or []),
-                }
-            else:
-                spec = await _srv._app_builder_generate(description, mode="build")
-                if meta.get("name"):
-                    spec["name"] = str(meta["name"])[:80]
-                created = _apps.create_app(spec)
-                output = {
-                    "app_id": created.get("id"),
-                    "name": created.get("name"),
-                    "kind": created.get("kind"),
-                    "schedule": created.get("schedule"),
-                    "surface_components": len(
-                        (created.get("surface") or {}).get("components") or []),
-                }
-            return AgentResult(
-                success=True, agent_name=skill.name, output=output,
-                elapsed_s=time.time() - started), rendered
-        except Exception as exc:
-            return AgentResult(
-                success=False, agent_name=skill.name,
-                error=f"{type(exc).__name__}: {exc}"[:800],
-                elapsed_s=time.time() - started), rendered
-
     # SECTIONED LONG-REPORT PATH (before the tool loop).
     # A sectioned skill (the formatter) with two or more upstream results writes
     # one focused section per result and assembles them (skills.
@@ -6383,6 +6697,10 @@ policy_notes: list | None = None,
     # masking the real "returned no usable JSON" failure with a crash.
     produced: list[dict] = []
     render_errors: list[str] = []
+    # A coder's submit_code call, captured verbatim from its arguments (see
+    # _capture). Structured delivery beats reply-text parsing: the sandbox
+    # handoff reads this code exactly as the model wrote it.
+    _submitted_code: dict | None = None
     if tools:
         # Multi-turn tool-use loop. mcp_runner opens one MCP stdio session
         # per skill invocation, dispatches each tool_call the model emits,
@@ -6556,12 +6874,22 @@ policy_notes: list | None = None,
                 return args
 
         def _capture(name, args, ok, text, lat):
+            nonlocal _submitted_code
             # Receipt tracking: every dispatched tool lands here, so a skill that
             # CLAIMS it called a tool can be checked against what actually ran.
             dispatched.append(str(name))
             _outcomes.on_tool_outcome(
                 name=name, arguments=args, ok=ok, result_text=text,
                 latency_s=lat, session_id=session_id, run_id=session_id)
+            if name == "submit_code" and ok and isinstance(args, dict):
+                _sc = str(args.get("code") or "")
+                if _sc.strip():
+                    _submitted_code = {
+                        "code": _sc,
+                        "why": str(args.get("why") or ""),
+                        "read": args.get("read") or [],
+                    }
+                return
             if name != "render_document":
                 return
             if not ok:
@@ -6846,6 +7174,20 @@ policy_notes: list | None = None,
         ), rendered
     parsed = parse_skill_json(reply.get("text", ""))
 
+    # SUBMITTED CODE (coder): a submit_code tool call is structured delivery —
+    # its `code` argument arrived exactly as written, bypassing the whole
+    # text-parse/repair gauntlet. It wins over anything extracted from the
+    # reply text; why/read fill in only where the reply left them blank.
+    if skill.name == "coder" and _submitted_code:
+        parsed = dict(parsed or {})
+        parsed["code"] = _submitted_code["code"]
+        if _submitted_code.get("why") and not parsed.get("why"):
+            parsed["why"] = _submitted_code["why"]
+        if _submitted_code.get("read") and not parsed.get("read"):
+            parsed["read"] = _submitted_code["read"]
+        print("[skills] coder: using submit_code payload for the sandbox "
+              "handoff")
+
     # The model sometimes writes the tool call as DATA instead of making one:
     # {"render_document": {"format": "pdf", "blocks": [...]}}. That parses as
     # a perfectly good object, so the node reported success while nothing was
@@ -6870,6 +7212,47 @@ policy_notes: list | None = None,
             parsed["code"] = _code
             print("[skills] coder: normalized code key "
                   f"(had {sorted(parsed.keys())})")
+
+    # CODER TOOL-CALL GUARD: the coder emitted a tool call as DATA —
+    # {"tool": "list_dir", "path": "."} — and no tool ever ran (the JSON-repair
+    # call, which has no tools, is the usual source). Marked complete, that
+    # shape fed the sandbox the bare word `list_dir` as its program. Fail the
+    # node honestly instead: nothing was listed, read, or edited.
+    if (skill.name == "coder" and isinstance(parsed, dict)
+            and parsed.get("tool") and not dispatched):
+        print(f"[skills] coder: emitted tool call {parsed.get('tool')!r} "
+              f"as its answer but no tool ran — reporting an honest failure")
+        return AgentResult(
+            success=False, agent_name=skill.name, output=parsed,
+            elapsed_s=time.time() - started,
+            provider=reply.get("provider", ""),
+            error=(f"coder emitted a tool call ({parsed.get('tool')!r}) as "
+                   f"its answer but no tool actually ran — nothing was "
+                   f"listed, read, edited, or executed"),
+        ), rendered
+
+    # CODER NO-WORK GUARD: the coder ran no tools and returned no code — it
+    # did nothing, whatever its prose claims. Observed live (the JSON fixer
+    # had turned the coder's prose into {"description": "The Python script
+    # has been created and verified…", "printed_output": [...]}): marked
+    # complete, that receipt starved the sandbox ("no code in upstream coder
+    # output") and the recovery planner trusted it and planned only a
+    # formatter around a script that never existed. A coder output is a code
+    # snippet or a set of tool edits; neither happened here, so fail the
+    # node and let recovery re-ask with the reason in front of it.
+    if (skill.name == "coder" and isinstance(parsed, dict) and not dispatched
+            and not _coder_code_from_output(parsed)
+            and not _coder_file_code(parsed)):
+        print("[skills] coder: returned no code and ran no tools — "
+              "reporting an honest failure")
+        return AgentResult(
+            success=False, agent_name=skill.name, output=parsed,
+            elapsed_s=time.time() - started,
+            provider=reply.get("provider", ""),
+            error=("coder returned no code and ran no tools — nothing was "
+                   "written or executed; return the snippet itself as "
+                   "{\"code\": ...} or make the tool calls"),
+        ), rendered
 
     # RECEIPT GUARD (action): the node claims it called a tool but the loop
     # dispatched NOTHING — the "result" is fabricated. Fail honestly instead of
@@ -7318,6 +7701,9 @@ policy_notes: list | None = None,
         ), rendered
 
     out = dict(parsed)
+    if skill.name == "formatter":
+        out = await _final_answer_guard(skill, out, rendered, session_id,
+                                        resolved)
     if _authoritative:
         # The receipt and produced_files.json read these. They come from the
         # tool, so they cannot be a hallucination. Only set when there IS one:

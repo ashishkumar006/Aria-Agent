@@ -536,6 +536,31 @@ def test_restore_refuses_a_file_that_left_the_session(ws):
     assert _read(f) == "v2\n", "a refused file is untouched"
 
 
+def test_restore_is_atomic_when_a_blob_is_missing(ws):
+    """All-or-nothing: one file's stored bytes gone must not leave the other
+    files restored and this one stranded mid-checkpoint. Preflight catches
+    the missing blob before anything is written."""
+    root, abs_for = ws
+    a, b = root / "a.py", root / "b.py"
+    _write(a, "a original\n")
+    _write(b, "b original\n")
+    sr.take(SID, "ws/a.py", "edit_file", "s", "d", abs_for, turn="t-1")
+    sr.take(SID, "ws/b.py", "edit_file", "s", "d", abs_for, turn="t-1")
+    _write(a, "a edited\n")
+    _write(b, "b edited\n")
+    cp = sr.checkpoints(SID)[0]
+    assert cp["files"] == 2
+    (sr.blob_dir("_default") / sr._blob_name(b"b original\n")).unlink()
+
+    got = sr.restore_checkpoint(SID, cp["id"], abs_for)
+    assert not got["ok"], got
+    assert got.get("atomic") is True
+    assert got["restored"] == [] and got["removed"] == []
+    assert _read(a) == "a edited\n", "the intact file must not be half-restored"
+    assert _read(b) == "b edited\n"
+    assert not list(root.glob(".*.aria-cp-*")), "no staged temp file may survive"
+
+
 # ── sessions and storage ─────────────────────────────────────────────────────
 
 def test_two_sessions_do_not_share_pending_reviews(ws, tmp_path):

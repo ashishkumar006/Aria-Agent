@@ -69,6 +69,26 @@ def _normalize(raw: dict[str, Any]) -> dict[str, Any] | None:
     # `owned_by`, which this endpoint omits for most entries.
     vendor = mid.split("/", 1)[0] if "/" in mid else ""
     desc = str(raw.get("description") or "").strip().split("\n", 1)[0]
+    # The model's OWN offered thinking levels live under opencode.* upstream:
+    # `reasoning_options` declares e.g. ["none","low","high","max"] for one
+    # model and ["minimal","low","medium","high","xhigh","max"] for another,
+    # and `variants` carries the same efforts per named variant. Read the
+    # options first, fall back to the variant efforts, and present them in
+    # canonical order minus "none" (the off state — the picker's Default).
+    _oc = raw.get("opencode") or {}
+    _offered: list[str] = []
+    for _o in _oc.get("reasoning_options") or []:
+        if isinstance(_o, dict) and _o.get("type") == "effort":
+            _offered = [v for v in (_o.get("values") or []) if isinstance(v, str)]
+            break
+    if not _offered:
+        for _var in (_oc.get("variants") or {}).values():
+            if isinstance(_var, dict):
+                _r = _var.get("reasoning")
+                if isinstance(_r, dict) and isinstance(_r.get("effort"), str):
+                    _offered.append(_r["effort"])
+    _order = ["minimal", "low", "medium", "high", "xhigh", "max"]
+    reasoning_efforts = [v for v in _order if v in _offered]
     return {
         "id": mid,
         "name": str(raw.get("name") or mid),
@@ -84,6 +104,12 @@ def _normalize(raw: dict[str, Any]) -> dict[str, Any] | None:
         "supports_vision": "image" in (arch.get("input_modalities") or []),
         "supports_reasoning": "reasoning" in params
         or "reasoning_effort" in params,
+        # The model's own offered thinking levels (see _offered above);
+        # empty for toggle-only and non-reasoning models, which hides the
+        # picker's Think menu instead of offering levels that do nothing.
+        "reasoning_efforts": reasoning_efforts,
+        "reasoning_via": ("scalar" if "reasoning_effort" in params
+                          else "object" if "reasoning" in params else ""),
         "description": desc[:200],
     }
 
@@ -108,6 +134,18 @@ _CODE_MODEL_PREFERENCE = (
     "poolside/laguna-s-2.1:free",
     "nvidia/nemotron-3-super-120b-a12b:free",
 )
+
+
+def reasoning_via(model: str) -> str:
+    """How the cached roster says effort must be sent for `model`:
+    "scalar" (top-level reasoning_effort), "object" (reasoning:{effort}),
+    or "" when the roster does not know the model / it does not reason.
+    Providers fall back to the scalar when this answers "" for a model
+    they were asked to reason on before any roster fetch landed."""
+    for m in _LAST_GOOD.get("models") or []:
+        if isinstance(m, dict) and m.get("id") == model:
+            return str(m.get("reasoning_via") or "")
+    return ""
 
 
 def pick_default_model(roster: list[dict[str, Any]] | None) -> str | None:

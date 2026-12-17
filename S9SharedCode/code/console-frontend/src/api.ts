@@ -465,7 +465,25 @@ export interface StudioRunFrames {
   live?: boolean;
   status?: string;
   unreadable?: number;
+  /** Total transcript LINES read (the `after` cursor domain). Frames.length
+   *  is not a cursor: an unreadable line is skipped in the frames but still
+   *  occupies a line, so following by frame count re-read the tail. */
+  lines?: number;
   error?: string;
+}
+
+/** A parked approval reconstructed from the server registry — the exact
+ *  `permission` frame shape the live stream sends, plus the run it parks. */
+export interface StudioPendingPermission {
+  id?: string;
+  tool?: string;
+  path?: string;
+  summary?: string;
+  diff?: string;
+  rememberable?: boolean;
+  run?: string;
+  args?: Record<string, unknown>;
+  [key: string]: unknown;
 }
 
 /** Slice 6 — what `@<fragment>` can complete to. Paths come back in the
@@ -1031,6 +1049,10 @@ export interface CodeAgentChange {
 export interface StudioHunk {
   id: string;
   index: number;
+  /** Which identical copy this hunk is (0-based) — the fingerprint encodes
+   *  it; anchoring and applying must honour it or a duplicated block is
+   *  always decided at its first copy. */
+  occurrence?: number;
   header: string;
   old_start: number;
   old_lines: number;
@@ -1121,6 +1143,10 @@ export interface KiloModel {
   supports_tools: boolean;
   supports_vision: boolean;
   supports_reasoning: boolean;
+  /** Thinking levels this model accepts, from the gateway roster (derived
+   *  upstream from which effort parameter the model declares). Absent on a
+   *  stale roster — fall back to supports_reasoning. */
+  reasoning_efforts?: string[];
   description: string;
 }
 
@@ -2280,6 +2306,12 @@ export const api = {
   studioPickFolder: () =>
     pj<{ path?: string; cancelled?: boolean; error?: string }>(
       '/api/studio/pick-folder', {}),
+  /** Attach-from-disk: OS file picker; the server copies the pick into the
+   *  session's first root under .studio-attachments/ and returns its
+   *  session-relative path for `@` insertion. */
+  studioPickFile: (sid: string) =>
+    pj<{ rel?: string; name?: string; cancelled?: boolean; error?: string }>(
+      `/api/studio/pick-file${sidQs(sid)}`, {}),
   studioPlayground: (sid: string) =>
     pj<StudioWorkspace>(`/api/studio/playground${sidQs(sid)}`, {}),
   studioReset: (sid: string) =>
@@ -2344,6 +2376,12 @@ export const api = {
   studioRunStop: (sid: string, id: string) =>
     pj<{ ok?: boolean; id?: string; error?: string; note?: string }>(
       '/api/studio/run/stop', { sid, id }),
+  /** The approval this session is parked on right now — how a reloaded or
+   *  second tab rebuilds the card the live stream showed the first tab. */
+  studioPendingPermission: (sid: string, signal?: AbortSignal) =>
+    j<{ sid?: string; pending?: StudioPendingPermission | null }>(
+      `/api/studio/pending-permission?sid=${encodeURIComponent(sid)}`,
+      { cache: 'no-store', ...(signal ? { signal } : {}) }),
   /** What `@<fragment>` completes to, across every folder the session holds.
    *  Server-side on purpose: the alternative is shipping a whole repository
    *  tree to the browser to filter it on every keystroke. */
@@ -2585,7 +2623,11 @@ export const api = {
                             process-wide default workspace instead of the
                             project the user opened. That is the one failure
                             this parameter exists to prevent. */
-                         sid?: string): AsyncGenerator<CodeAgentFrame> {
+                         sid?: string,
+                         /* Thinking effort forwarded to the gateway
+                            (low/medium/high) when the selected model
+                            supports reasoning; unset keeps gateway defaults. */
+                         effort?: string): AsyncGenerator<CodeAgentFrame> {
     const r = await fetch(`/api/code/agent${sidQs(sid)}`, {
       method: 'POST',
       headers: headers({ 'Content-Type': 'application/json' }),
@@ -2598,6 +2640,7 @@ export const api = {
         ...(autoApprove ? { auto_approve: true } : {}),
         ...(readOnly ? { read_only: true } : {}),
         ...(autoApproveExec ? { auto_approve_exec: true } : {}),
+        ...(effort ? { effort } : {}),
         ...(session ? { session } : {}),
         ...(context?.tabs?.length ? { tabs: context.tabs } : {}),
         ...(context?.diagnostics?.length

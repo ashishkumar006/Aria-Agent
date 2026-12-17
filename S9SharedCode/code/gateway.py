@@ -646,7 +646,8 @@ class _RoutedLLM:
     async def stream_chat(self, *, messages, tools=None, tool_choice="auto",
                           provider: str = None, model: str = None,
                           max_tokens=2048, temperature=0.7,
-                          agent=None, session=None, route_affinity=None):
+                          agent=None, session=None, route_affinity=None,
+                          reasoning=None):
 
         """Stream /v1/chat and yield events as they arrive.
 
@@ -672,6 +673,8 @@ class _RoutedLLM:
             "agent": agent, "session": session,
             "route_affinity": route_affinity or _NODE_AFFINITY.get(),
         }
+        if reasoning:
+            body["reasoning"] = reasoning
         if tools:
             body["tools"] = tools
             body["tool_choice"] = tool_choice or "auto"

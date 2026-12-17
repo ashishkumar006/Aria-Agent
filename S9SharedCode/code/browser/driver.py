@@ -303,7 +303,19 @@ class BaseDriver:
     async def run(self) -> DriverResult:
         failures = 0
         for turn in range(1, self.config.max_steps + 1):
-            done, success, note = await self.step(turn)
+            try:
+                done, success, note = await self.step(turn)
+            except Exception as e:  # noqa: BLE001
+                # A gateway outage or a driver fault must not crash the layer:
+                # the skill escalates on a failed DriverResult, and a raised
+                # exception used to burn the whole layer attempt on both a11y
+                # and vision before "all layers exhausted".
+                failures += 1
+                if failures >= self.config.max_failures:
+                    return DriverResult(
+                        False, f"step error: {type(e).__name__}: {e}",
+                        steps=self.steps)
+                continue
             last = self.steps[-1]
             # Failure detector: outcome segments starting with "error" only,
             # not any note merely containing the substring "error".

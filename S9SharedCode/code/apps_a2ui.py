@@ -209,12 +209,10 @@ def surface_for(app: dict[str, Any]) -> dict[str, Any]:
     add({"id": "root", "component": "Column", "children": children,
          "gap": "normal"})
 
-    surface = {
-        "surfaceId": f"app:{app_id}",
-        "catalogId": _cat.CATALOG_ID,
-        "rootComponent": "root",
-        "components": c,
-    }
+    # The same producer the model-generated path uses, so an app surface and
+    # a generated one carry exactly the same envelope and are validated here
+    # rather than by a client.
+    surface = _cat.make_surface(c, {}, surface_id=f"app:{app_id}")
     notes: list[str] = []
     if len(items) > MAX_TABLE_ROWS:
         notes.append(f"{len(items)} items; showing the first {MAX_TABLE_ROWS}.")
@@ -243,25 +241,26 @@ def validated_surface(app: dict[str, Any]) -> dict[str, Any]:
     if (isinstance(own, dict) and isinstance(own.get("components"), list)
             and own["components"]):
         try:
-            comps = _cat.validate_components(own["components"])
+            # Validate the whole stored surface (it enforces catalogId and the
+            # data bindings), then rebuild it through the one producer.
+            checked = _cat.validate_surface(own)
+            surface = _cat.make_surface(
+                checked["components"], checked.get("data"),
+                surface_id=str(checked.get("surfaceId")
+                               or f"app:{app.get('id')}"),
+                text=checked.get("text"))
         except _cat.CatalogError as e:
+            fields = e.detail()
             fallback_note = (
                 "the app's own surface no longer validates "
-                f"({str(e)[:120]}); showing the tracker view instead")
+                f"({str(e)[:120]}) at {fields.get('path') or '?'}"
+                f" [{fields.get('component') or '-'}]; showing the tracker "
+                "view instead")
         else:
-            return {
-                "surface": {
-                    "surfaceId": str(own.get("surfaceId") or f"app:{app.get('id')}"),
-                    "catalogId": own.get("catalogId") or _cat.CATALOG_ID,
-                    "rootComponent": own.get("rootComponent") or "root",
-                    "data": own.get("data") or {},
-                    "components": comps,
-                },
-                "notes": [],
-            }
+            return {"surface": surface, "notes": []}
+    # surface_for already validates through make_surface; re-validating the
+    # normalised output would wrap `props` a second time for no benefit.
     out = surface_for(app)
-    out["surface"]["components"] = _cat.validate_components(
-        out["surface"]["components"])
     if fallback_note:
         out["notes"] = list(out.get("notes") or []) + [fallback_note]
     return out

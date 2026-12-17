@@ -94,7 +94,7 @@ export function FolderPicker({ open, onClose, onPick }: {
           <Label className="flex-1">Open folder</Label>
           <button type="button" onClick={onClose}
                   aria-label="Close the picker" title="Close"
-                  className="flex h-6 w-6 items-center justify-center rounded-md text-zinc-500 transition-colors hover:bg-white/5 hover:text-zinc-100">
+                  className="flex h-6 w-6 items-center justify-center rounded-md text-zinc-400 transition-colors hover:bg-white/5 hover:text-zinc-100">
             <X size={13} />
           </button>
         </div>
@@ -104,19 +104,19 @@ export function FolderPicker({ open, onClose, onPick }: {
           <button type="button" onClick={() => void load(listing?.parent || '')}
                   disabled={atDrives}
                   title="Up one level" aria-label="Up one level"
-                  className="flex h-6 w-6 flex-none items-center justify-center rounded-md text-zinc-500 transition-colors hover:bg-white/5 hover:text-zinc-100 disabled:opacity-30">
+                  className="flex h-6 w-6 flex-none items-center justify-center rounded-md text-zinc-400 transition-colors hover:bg-white/5 hover:text-zinc-100 disabled:opacity-30">
             <ArrowUp size={13} />
           </button>
           <div className="flex min-w-0 flex-1 items-center gap-1 rounded-md border border-glass-border bg-black/30 px-2 py-1">
-            <Monitor size={12} aria-hidden className="flex-none text-zinc-500" />
+            <Monitor size={12} aria-hidden className="flex-none text-zinc-400" />
             <span className="min-w-0 flex-1 truncate font-mono text-[11px] text-zinc-300"
                   title={atDrives ? 'This PC' : current}>
               {atDrives ? 'This PC' : current}
             </span>
-            {busy && <span className="flex-none font-mono text-[10px] text-zinc-600">…</span>}
+            {busy && <span className="flex-none font-mono text-[10px] text-zinc-400">…</span>}
           </div>
           <button type="button" onClick={() => setTyping((v) => !v)}
-                  className="flex-none rounded-md px-1.5 py-1 text-[11px] text-zinc-500 transition-colors hover:text-zinc-200">
+                  className="flex-none rounded-md px-1.5 py-1 text-[11px] text-zinc-400 transition-colors hover:text-zinc-200">
             {typing ? 'browse' : 'type a path'}
           </button>
         </div>
@@ -135,7 +135,7 @@ export function FolderPicker({ open, onClose, onPick }: {
                    }}
                    placeholder="C:\\Users\\…\\my-project"
                    aria-label="Folder path"
-                   className="min-w-0 flex-1 rounded-md border border-glass-border bg-black/30 px-2 py-1 font-mono text-[12px] text-zinc-100 outline-none placeholder:text-zinc-600 focus:border-white/20" />
+                   className="min-w-0 flex-1 rounded-md border border-glass-border bg-black/30 px-2 py-1 font-mono text-[12px] text-zinc-100 outline-none placeholder:text-zinc-400 focus:border-white/20" />
             <button type="button"
                     onClick={() => { void load(typed.trim()); setTyping(false); }}
                     className="rounded-md border border-glass-border px-2 py-1 text-[12px] text-zinc-200 hover:bg-white/5">
@@ -150,19 +150,19 @@ export function FolderPicker({ open, onClose, onPick }: {
             <button type="button" onClick={() => void load('')}
                     className={'flex items-center gap-2 rounded-md px-2 py-1.5 text-left text-[12px] transition-colors '
                       + (atDrives ? 'bg-white/[0.06] text-zinc-100' : 'text-zinc-400 hover:bg-white/5 hover:text-zinc-200')}>
-              <Monitor size={13} aria-hidden className="flex-none text-zinc-500" />
+              <Monitor size={13} aria-hidden className="flex-none text-zinc-400" />
               <span className="truncate">This PC</span>
             </button>
             {quick.length > 0 && (
               <>
-                <p className="px-2 pb-0.5 pt-2 text-[9.5px] font-bold uppercase tracking-[0.14em] text-zinc-600">Quick access</p>
+                <p className="px-2 pb-0.5 pt-2 text-[9.5px] font-bold uppercase tracking-[0.14em] text-zinc-400">Quick access</p>
                 {quick.map((d) => (
                   <button key={d.path} type="button" onClick={() => void load(d.path)}
                           title={d.path}
                           className={'flex items-center gap-2 rounded-md px-2 py-1.5 text-left text-[12px] transition-colors '
                             + (current === d.path ? 'bg-white/[0.06] text-zinc-100'
                                                  : 'text-zinc-400 hover:bg-white/5 hover:text-zinc-200')}>
-                    <Folder size={13} aria-hidden className="flex-none text-zinc-500" />
+                    <Folder size={13} aria-hidden className="flex-none text-zinc-400" />
                     <span className="min-w-0 flex-1 truncate">{d.name}</span>
                   </button>
                 ))}
@@ -170,14 +170,14 @@ export function FolderPicker({ open, onClose, onPick }: {
             )}
             {drives.length > 0 && (
               <>
-                <p className="px-2 pb-0.5 pt-2 text-[9.5px] font-bold uppercase tracking-[0.14em] text-zinc-600">Devices</p>
+                <p className="px-2 pb-0.5 pt-2 text-[9.5px] font-bold uppercase tracking-[0.14em] text-zinc-400">Devices</p>
                 {drives.map((d) => (
                   <button key={d.path} type="button" onClick={() => void load(d.path)}
                           title={d.path}
                           className={'flex items-center gap-2 rounded-md px-2 py-1.5 text-left text-[12px] transition-colors '
                             + (current === d.path ? 'bg-white/[0.06] text-zinc-100'
                                                  : 'text-zinc-400 hover:bg-white/5 hover:text-zinc-200')}>
-                    <HardDrive size={13} aria-hidden className="flex-none text-zinc-500" />
+                    <HardDrive size={13} aria-hidden className="flex-none text-zinc-400" />
                     <span className="min-w-0 flex-1 truncate">{d.name}</span>
                   </button>
                 ))}
@@ -207,10 +207,10 @@ export function FolderPicker({ open, onClose, onPick }: {
                         title={!d.selectable ? `${d.reason} — you can still open it to reach another folder` : d.path}
                         className="flex w-full min-w-0 items-center gap-2 rounded-md px-2 py-1.5 text-left transition-colors hover:bg-white/5">
                   {isDrive(d)
-                    ? <HardDrive size={14} aria-hidden className="flex-none text-zinc-500" />
+                    ? <HardDrive size={14} aria-hidden className="flex-none text-zinc-400" />
                     : <Folder size={14} aria-hidden className={d.selectable ? 'flex-none text-zinc-400' : 'flex-none text-zinc-700'} />}
                   <span className={'min-w-0 flex-1 truncate font-mono text-[12px] '
-                                   + (d.selectable ? 'text-zinc-200' : 'text-zinc-600')}>
+                                   + (d.selectable ? 'text-zinc-200' : 'text-zinc-400')}>
                     {d.name}
                   </span>
                   <span className="w-[72px] flex-none text-[11px] text-zinc-muted">
@@ -219,7 +219,7 @@ export function FolderPicker({ open, onClose, onPick }: {
                 </button>
               ))}
               {listing?.truncated && (
-                <p className="px-2 py-1.5 font-mono text-[10.5px] text-zinc-600">
+                <p className="px-2 py-1.5 font-mono text-[10.5px] text-zinc-400">
                   too many folders here — showing the first 300 alphabetically
                 </p>
               )}

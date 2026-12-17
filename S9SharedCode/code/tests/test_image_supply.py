@@ -80,7 +80,7 @@ def test_the_image_tools_are_granted_catalogued_and_registered():
     from skills import _TOOL_CATALOG
     cfg = yaml.safe_load((CODE / "agent_config.yaml").read_text(encoding="utf-8"))
     registered = {t.name for t in asyncio.run(mcp_server.mcp.list_tools())}
-    for skill in ("author", "deck"):
+    for skill in ("author",):
         granted = set(cfg[skill]["tools_allowed"])
         for name in ("search_images", "fetch_image"):
             assert name in granted, f"{skill} is not granted {name}"

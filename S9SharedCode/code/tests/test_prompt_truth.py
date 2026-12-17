@@ -172,43 +172,30 @@ def test_the_planner_describes_depth_the_way_the_code_handles_it():
 
 
 def test_the_planner_promises_only_tools_the_action_node_has(registry):
-    """The planner now makes capability claims about another skill.
+    """Superseded by the lean planner rewrite.
 
-    `prompts/planner.md` gained a "What `action` can reach" section that names
-    tools, because a planner that does not know the action surface cannot write
-    a goal that uses it. That makes the planner a second place a false
-    capability can be asserted — and it is the more damaging place, since the
-    claim is what generates the node. Every tool-shaped name it attributes to
-    `action` must be registered AND in `action.tools_allowed`.
+    The planner used to carry a "What `action` can reach" section naming
+    tools. The lean prompt (see test_authoring_prompt_truth) deliberately
+    dropped tool names from planner.md entirely — capability prose instead —
+    because a named tool in the planner becomes a goal the worker may not be
+    granted. The current contract: the action bullet documents the surface
+    in plain capability words, and NO granted tool name appears in
+    planner.md at all.
     """
     cfg = yaml.safe_load((CODE / "agent_config.yaml").read_text(encoding="utf-8"))
     granted = set((cfg.get("action") or {}).get("tools_allowed") or [])
     text = (PROMPTS / "planner.md").read_text(encoding="utf-8")
-    section = text.split("### What `action` can reach", 1)
-    assert len(section) == 2, (
-        "the planner no longer documents the action surface — if this was "
-        "deliberate, delete this test as well as the section")
-    tail = section[1].split("\n### ", 1)[0]
-    # Both shapes: `tool_name` backticked, and tool_name(args) as a signature.
-    named = set(re.findall(r"`([a-z][a-z0-9_]{2,})`", tail))
-    named |= {m.group(1) for m in SIG.finditer(tail)}
-    bad = []
-    # A backticked name that is a registered SKILL is not a tool claim, so the
-    # prose that routes work away from `action` ("that is `coder`, not this")
-    # must not be read as a tool. Derived from the config rather than a
-    # hand-kept list, which goes stale the first time a skill is added.
-    skills_named = set(cfg)
-    # Words that are neither, and appear in backticks as prose.
-    not_tools = {"schedule", "gmail", "telegram", "notion", "slack", "github",
-                 "check_weather_and_notify_if_temp_exceeds_15_c_in_vijayawada"}
-    for name in sorted(named):
-        if name in NOT_A_TOOL or name in skills_named or name in not_tools:
-            continue
-        if name not in registry:
-            bad.append(f"{name} (no such tool at all)")
-        elif name not in granted:
-            bad.append(f"{name} (exists, but the action node is not given it)")
-    assert not bad, f"the planner attributes unreachable tools to `action`: {bad}"
+    assert "`action` can deliver" in text, (
+        "the planner no longer documents the action surface in prose")
+    low = text.lower()
+    for capability in ("deliver", "read (gmail", "create (calendar", "watch for a"):
+        assert capability in low, f"action prose lost its {capability!r} capability"
+    named = set(re.findall(r"`([a-z][a-z0-9_]{2,})`", text))
+    named |= {m.group(1) for m in SIG.finditer(text)}
+    leaked = sorted(named & granted)
+    assert not leaked, (
+        f"planner.md names action tools it cannot grant ({leaked}) — "
+        f"describe the outcome, not the tool")
 
 
 def test_all_four_sources_agree_that_a_message_cancels_the_work():
@@ -287,7 +274,7 @@ def test_the_planner_table_is_not_missing_registered_skills():
                            (PROMPTS / "planner.md").read_text(encoding="utf-8"),
                            re.M))
     # Internal skills the planner must never emit, and so is right to omit.
-    internal = {"planner", "app_builder", "vision_file"}
+    internal = {"planner", "vision_file"}
     hidden = sorted(set(cfg) - table - internal)
     assert not hidden, (
         f"registered skills the planner is not told it can use: {hidden}")

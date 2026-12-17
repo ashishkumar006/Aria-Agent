@@ -29,6 +29,7 @@ from __future__ import annotations
 import ctypes
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -46,7 +47,17 @@ DEFAULT_MAX_OUTPUT = 64_000
 PYTHON_TIMEOUT_S = 30
 PYTHON_STDOUT_CAP = 1_000_000
 PYTHON_STDERR_CAP = 1_000_000
-PYTHON_ENV_WHITELIST = ("PATH", "HOME", "LANG", "LC_ALL", "LC_CTYPE")
+PYTHON_ENV_WHITELIST = ("PATH", "HOME",
+                        # Windows home/temp resolution. `Path.home()` and
+                        # `os.path.expanduser("~")` consult HOME, then
+                        # USERPROFILE, then HOMEDRIVE+HOMEPATH — with none of
+                        # them set (HOME is normally absent on Windows) every
+                        # script that touches ~/Downloads dies with
+                        # "Could not determine home directory." (observed
+                        # live). TEMP/TMP are what tempfile needs inside the
+                        # child. None of these names is credential-shaped.
+                        "USERPROFILE", "HOMEDRIVE", "HOMEPATH", "TEMP", "TMP",
+                        "LANG", "LC_ALL", "LC_CTYPE")
 
 #: Same rule the check subprocess used before this module existed: any
 #: credential-shaped name, plus this app's own ARIA_* configuration.
@@ -329,6 +340,113 @@ def _cap_text(text: str, cap: int) -> tuple[str, bool]:
             True)
 
 
+# ── optional container backend ──────────────────────────────────────────────
+# The Job Object is a resource boundary, not a security boundary: the child
+# can still reach the filesystem and the network (see the module docstring).
+# For real isolation an operator can set ARIA_SANDBOX_BACKEND=docker, which
+# runs `run_python` inside a throwaway container with no network by default,
+# a read-write mount of ONLY the work directory, and the same memory/process
+# caps. The default stays the Job Object, so nothing changes unless asked.
+
+def _backend() -> str:
+    """'docker' when the operator opted in AND docker is installed, else 'jobobject'."""
+    want = (os.environ.get("ARIA_SANDBOX_BACKEND") or "jobobject").strip().lower()
+    if want in ("docker", "container") and shutil.which("docker"):
+        return "docker"
+    return "jobobject"
+
+
+def docker_argv(image: str, inner_argv: list[str], cwd: str,
+                env_pairs: dict | None = None, memory_mb: int = 1024,
+                procs: int = 24, network: str = "none",
+                name: str = "") -> list[str]:
+    """The `docker run` argv for one sandboxed process. Pure and testable.
+
+    - `--network none` by default (opt in with ARIA_SANDBOX_NETWORK=host).
+    - The work directory is the ONLY mount, at /work, and is the cwd.
+    - Memory and pids are capped exactly as the Job Object caps them.
+    - The environment is passed explicitly (never inherited from the host).
+    - A `name` lets a timeout kill the container, not just the client.
+    """
+    argv = ["docker", "run", "--rm", "-i"]
+    if name:
+        argv += ["--name", name]
+    argv += ["--network", network,
+             "--memory", f"{int(memory_mb)}m",
+             "--pids-limit", str(int(procs)),
+             "--cpus", "1",
+             "-v", f"{cwd}:/work", "-w", "/work"]
+    for k, v in (env_pairs or {}).items():
+        argv += ["-e", f"{k}={v}"]
+    argv.append(image)
+    argv += list(inner_argv)
+    return argv
+
+
+def _container_run(inner_argv: list[str], cwd: str, timeout_s: float,
+                   env: dict, max_output: int) -> ExecResult:
+    """Run `inner_argv` in a container; same ExecResult contract as `run`."""
+    image = os.environ.get("ARIA_SANDBOX_IMAGE", "python:3.11-slim")
+    network = (os.environ.get("ARIA_SANDBOX_NETWORK") or "none").strip() or "none"
+    mb = int(os.environ.get("ARIA_SANDBOX_MEMORY_MB", "1024") or 1024)
+    procs = int(os.environ.get("ARIA_SANDBOX_PROCESSES", "24") or 24)
+    name = f"aria-sbx-{os.getpid()}-{int(time.time() * 1000)}"
+    argv = docker_argv(image, inner_argv, cwd, env, mb, procs, network, name)
+    t0 = time.monotonic()
+    try:
+        proc = subprocess.Popen(argv, stdin=subprocess.DEVNULL,
+                               stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                               env=clean_env())
+    except FileNotFoundError as e:
+        return ExecResult(False, None, "", "", 0, error=str(e))
+    except Exception as e:  # noqa: BLE001
+        return ExecResult(False, None, "", "", 0,
+                          error=f"{type(e).__name__}: {e}")
+    out, err = bytearray(), bytearray()
+    readers = [
+        threading.Thread(target=_drain,
+                         args=(proc.stdout, out, max_output, {"total": 0}),
+                         daemon=True),
+        threading.Thread(target=_drain,
+                         args=(proc.stderr, err, max_output, {"total": 0}),
+                         daemon=True),
+    ]
+    for t in readers:
+        t.start()
+    timed_out = False
+    try:
+        proc.wait(timeout=max(1.0, float(timeout_s or DEFAULT_TIMEOUT_S)))
+    except subprocess.TimeoutExpired:
+        timed_out = True
+        try:
+            subprocess.run(["docker", "kill", name],
+                           capture_output=True, timeout=10,
+                           creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            proc.kill()
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            proc.wait(timeout=10)
+        except Exception:  # noqa: BLE001
+            pass
+    for t in readers:
+        t.join(timeout=2.0)
+    out_s = bytes(out).decode("utf-8", errors="replace")
+    err_s = bytes(err).decode("utf-8", errors="replace")
+    rc = proc.returncode
+    duration = int((time.monotonic() - t0) * 1000)
+    error = f"timed out after {timeout_s:g}s and was terminated" if timed_out else ""
+    return ExecResult(ok=(not timed_out) and rc == 0, exit_code=rc,
+                      stdout=out_s, stderr=err_s, duration_ms=duration,
+                      timed_out=timed_out,
+                      truncated=(len(out) >= max_output or len(err) >= max_output),
+                      backend="docker", error=error)
+
+
+
 def run_python(
     code: str,
     *,
@@ -337,6 +455,7 @@ def run_python(
     stderr_cap: int = PYTHON_STDERR_CAP,
     env_whitelist: tuple[str, ...] = PYTHON_ENV_WHITELIST,
     extra_env: dict[str, str] | None = None,
+    persist_dir: str | Path | None = None,
 ) -> dict:
     """Execute Python in a temporary directory under the shared boundary.
 
@@ -344,8 +463,10 @@ def run_python(
     the child gets a fresh cwd, a whitelisted environment, a wall-clock
     timeout, and the Job Object / process-group kill. The return shape is
     unchanged: exit code, bounded stdout/stderr, files written, timeout flag.
-    The temporary directory is deleted before returning; `files_written`
-    carries names and sizes only.
+    The temporary directory is deleted before returning; when `persist_dir`
+    is given, every written file is copied there first and its entry carries
+    the absolute `path` (and `rel`), so a path the agent reports stays
+    openable after the run.
     """
     scrubbed = {k: os.environ[k] for k in env_whitelist if k in os.environ}
     scrubbed["PYTHONIOENCODING"] = "utf-8"
@@ -358,7 +479,11 @@ def run_python(
         to = max(1.0, float(timeout_s or PYTHON_TIMEOUT_S))
         res = run([sys.executable, str(workdir / "main.py")], cwd=workdir,
                   timeout_s=to, env=scrubbed,
-                  max_output=max(stdout_cap, stderr_cap))
+                  max_output=max(stdout_cap, stderr_cap)) \
+            if _backend() != "docker" else \
+            _container_run(["python", "main.py"], cwd=str(workdir),
+                           timeout_s=to, env=scrubbed,
+                           max_output=max(stdout_cap, stderr_cap))
 
         stdout, so_trunc = _cap_text(res.stdout, stdout_cap)
         stderr = res.stderr
@@ -367,13 +492,30 @@ def run_python(
         stderr, se_trunc = _cap_text(stderr, stderr_cap)
 
         files = []
-        for p in sorted(workdir.iterdir()):
-            if p.name == "main.py":
+        out_root = Path(persist_dir) if persist_dir else None
+        # Recursive: code often writes into a subfolder ("downloads/x.json"),
+        # and the old top-level iterdir() reported only the FOLDER name with
+        # size 0 - so the path the agent printed pointed into a temp dir that
+        # is deleted on return, and the user could never open it.
+        for p in sorted(workdir.rglob("*")):
+            if not p.is_file() or p.name == "main.py":
                 continue
             try:
-                files.append({"name": p.name, "size_bytes": p.stat().st_size})
+                rel = p.relative_to(workdir)
+                entry = {"name": p.name,
+                         "rel": str(rel).replace("\\", "/"),
+                         "size_bytes": p.stat().st_size}
             except OSError:
                 continue
+            if out_root is not None:
+                try:
+                    dest = out_root / rel
+                    dest.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(p, dest)
+                    entry["path"] = str(dest)
+                except OSError as e:
+                    entry["persist_error"] = str(e)[:160]
+            files.append(entry)
 
         return {
             "exit_code": -1 if res.timed_out else (

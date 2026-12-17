@@ -1,10 +1,11 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { ArrowUp, ChevronDown, ChevronRight, FolderOpen, GitBranch, Globe, ListChecks, Plus, Sparkles, Square, TriangleAlert, X } from 'lucide-react';
+import { ArrowUp, Brain, Check, ChevronDown, ChevronRight, Circle, FolderOpen, Globe, ListChecks, Loader2, Plus, Square, TriangleAlert, Upload, X } from 'lucide-react';
 import { api, type CodeChecks, type StudioCommand, type StudioMention } from '../../api';
 import type { StudioRoot, StudioSession } from '../../api';
 import { ModelMenu } from '../../components/ModelMenu';
 import { sessionName } from '../../lib/studioSession';
+import { Btn } from './ui';
 
 /** The composer card: the input, its three context sources, its controls and
  *  the chips that say what the agent will actually be handed.
@@ -139,11 +140,12 @@ export interface RunMeta {
 
 export function Composer({ input, setInput, disabled, readOnly, setReadOnly,
                            approval, setApproval, plan, menu, setMenu, roots,
-                           onAddFolder, onBrowseDisk, onGit, projects, onOpenProject, onSwitchSession, running, send,
+                           onAddFolder, onBrowseDisk, projects, onOpenProject, onSwitchSession, running, send,
                            stop, composerRef, wide, sid, model, setModel,
                            onCommand, meta, problems, setProblems,
                            browserPage, setBrowserPage, refreshBrowser,
-                           onPickFile, onEnqueue }: {
+                           onPickFile, onEnqueue, effort = '', setEffort,
+                           efforts, onPickDiskFile }: {
   input: string;
   setInput: (v: string) => void;
   disabled: boolean;
@@ -151,12 +153,20 @@ export function Composer({ input, setInput, disabled, readOnly, setReadOnly,
   setReadOnly: (v: boolean) => void;
   approval: 'manual' | 'files' | 'files+exec';
   setApproval: (v: 'manual' | 'files' | 'files+exec') => void;
-  menu: '' | 'mode' | 'approval' | 'folder' | 'model' | 'projects';
-  setMenu: (v: '' | 'mode' | 'approval' | 'folder' | 'model' | 'projects') => void;
+  menu: '' | 'mode' | 'approval' | 'folder' | 'model' | 'projects' | 'attach' | 'effort';
+  setMenu: (v: '' | 'mode' | 'approval' | 'folder' | 'model' | 'projects' | 'attach' | 'effort') => void;
+  /** Thinking effort ('' = gateway default, else low/medium/high). */
+  effort?: string;
+  setEffort?: (v: string) => void;
+  /** Thinking levels the SELECTED model accepts, from the gateway roster.
+   *  Empty hides the menu entirely; undefined (no roster yet) shows the
+   *  standard three and the gateway strips what the model cannot honour. */
+  efforts?: string[];
+  /** OS file picker via the server; resolves to the copied workspace-
+   *  relative path, or null when cancelled/unavailable. */
+  onPickDiskFile?: () => Promise<string | null>;
   roots: StudioRoot[];
   onAddFolder: () => void;
-  /** Open the Git panel. */
-  onGit?: () => void;
   /** Open the in-app disk browser (drive list → folders). */
   onBrowseDisk?: () => void;
   /** Every project the studio knows, with its sessions. */
@@ -206,9 +216,47 @@ export function Composer({ input, setInput, disabled, readOnly, setReadOnly,
   const [commands, setCommands] = useState<StudioCommand[]>([]);
   const [checking, setChecking] = useState(false);
   const [checkNote, setCheckNote] = useState('');
-  /* Reasoning effort is a per-composer choice; the gateway's own effort flag
-     is read from it by the agent layer when a model supports it. */
-  const [effort, setEffort] = useState<'Low' | 'Medium' | 'High'>('High');
+  /* The `+` attach dropdown's own short list, fetched when it opens rather
+     than lifted from the `@` popup state (which only exists mid-token). */
+  const [attachFiles, setAttachFiles] = useState<StudioMention[]>([]);
+  const [attachBusy, setAttachBusy] = useState(false);
+  const [attachNote, setAttachNote] = useState('');
+  /* Portal anchor for the attach dropdown (see Menu: the scrolling controls
+     row clips absolute children painted above it). */
+  const attachBtnRef = useRef<HTMLButtonElement | null>(null);
+  const [attachRect, setAttachRect] = useState<{ left: number; bottom: number } | null>(null);
+  useEffect(() => {
+    if (menu !== 'attach') return;
+    let live = true;
+    if (attachBtnRef.current) {
+      const r = attachBtnRef.current.getBoundingClientRect();
+      setAttachRect({
+        left: Math.min(r.left, Math.max(8, window.innerWidth - 328)),
+        bottom: window.innerHeight - r.top + 4,
+      });
+    }
+    const onResize = () => setMenu('');
+    window.addEventListener('resize', onResize);
+    setAttachNote('');
+    void api.studioMentions(sid, '')
+      .then((r) => { if (live) setAttachFiles(r.matches || []); })
+      .catch(() => { if (live) setAttachFiles([]); });
+    return () => { live = false; window.removeEventListener('resize', onResize); };
+  }, [menu, sid, setMenu]);
+
+  /** Insert text at the caret and park the caret after it. */
+  const insertAtCaret = useCallback((text: string) => {
+    const el = composerRef.current;
+    const at = el?.selectionStart ?? caret;
+    const next = input.slice(0, at) + text + input.slice(at);
+    setInput(next);
+    setCaret(at + text.length);
+    setDismissed('');
+    requestAnimationFrame(() => {
+      const now = composerRef.current;
+      if (now) { now.focus(); now.setSelectionRange(at + text.length, at + text.length); }
+    });
+  }, [caret, input, setInput, composerRef]);
   /* Projects is its own centred dialog — it never reveals the Explorer. */
   const [projectsOpen, setProjectsOpen] = useState(false);
   /* The session flyout, rendered into document.body rather than inside the
@@ -311,7 +359,7 @@ export function Composer({ input, setInput, disabled, readOnly, setReadOnly,
           ? [
             { label: '#problems', hint: problems.length
               ? `${problems.length} from the last check`
-              : 'run a syntax check on the open file', value: '#problems' },
+              : 'show files the review list flagged with errors', value: '#problems' },
             { label: '#checks', hint: 'the project\'s own test/build output',
               value: '#checks' },
             ...(problems.length
@@ -385,8 +433,9 @@ export function Composer({ input, setInput, disabled, readOnly, setReadOnly,
         setProblems(rowsOut);
         label = '#problems';
         if (!rowsOut.length) {
-          setCheckNote('nothing flagged: the review list has no failing file. '
-                       + 'Checks are per-file syntax, not a full test run.');
+          setCheckNote('nothing flagged: no file in the review list has an error. '
+                       + 'This reads review errors, not a syntax pass — '
+                       + 'the Dock Problems tab checks open buffers.');
         }
       }
     } catch (e) {
@@ -451,53 +500,67 @@ export function Composer({ input, setInput, disabled, readOnly, setReadOnly,
 
   const approvalLabel = approval === 'manual' ? 'Manual'
     : approval === 'files' ? 'Auto files' : 'Auto files + commands';
+  const planDone = plan?.filter((s) => /done|complete/i.test(s.status)).length ?? 0;
+  const planDoing = plan?.findIndex((s) => /progress|doing/i.test(s.status)) ?? -1;
 
   return (
     <div data-composer-menu="" className="w-full">
-      <div className={'relative w-full rounded-xl border border-white/15 bg-surface-1 '
-                   + 'shadow-[0_1px_0_rgba(255,255,255,0.03)_inset] transition-colors '
-                   + 'focus-within:border-white/30'}>
+      <div className={'relative w-full rounded-sm border border-white/10 bg-surface-1 '
+                   + 'shadow-[0_1px_0_rgba(255,255,255,0.03)_inset] transition-colors duration-150 '
+                   + 'focus-within:border-accent/50 focus-within:bg-surface-2'}>
       {/* The agent's plan rides on top of the bar it is working from, and is
           gone the moment the last step is done. A checklist that finishes but
           stays on screen is a receipt nobody needs while typing the next task. */}
       {!!plan?.length && !plan.every((s) => /done|complete/i.test(s.status)) && (
-        <div className="border-b border-white/10 px-3 pb-1.5 pt-2">
-          <div className="flex items-center gap-1.5">
-            <ListChecks size={11} className="flex-none text-zinc-500" aria-hidden />
-            <span className="text-[11px] font-medium text-zinc-400">
-              plan · {plan.filter((s) => /done|complete/i.test(s.status)).length}/{plan.length}
+        <div className="border-b border-white/10 px-3 pb-2 pt-2">
+          <div className="flex items-center gap-2">
+            <ListChecks size={13} className="flex-none text-zinc-400" aria-hidden />
+            <span className="flex-none text-[12px] font-semibold text-zinc-200">Plan</span>
+            <span className="h-1 min-w-0 flex-1 overflow-hidden rounded-full bg-white/10" aria-hidden>
+              <span className="block h-full rounded-full bg-violet-400 transition-all duration-300"
+                    style={{ width: `${plan.length ? (100 * planDone) / plan.length : 0}%` }} />
+            </span>
+            <span className="flex-none text-[11px] tabular-nums text-zinc-400">
+              {planDone}/{plan.length}
             </span>
           </div>
-          <ol className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-0.5">
-            {plan.map((s, i) => (
-              <li key={`${s.title}-${i}`}
-                  className={'flex min-w-0 items-center gap-1 text-[11.5px] '
-                    + (/done|complete/i.test(s.status) ? 'text-zinc-600 line-through'
-                      : /progress|doing/i.test(s.status) ? 'text-zinc-200'
-                        : 'text-zinc-500')}>
-                <span aria-hidden className={/done|complete/i.test(s.status)
-                  ? 'text-ok' : /progress|doing/i.test(s.status) ? 'text-accent' : ''}>
-                  {/done|complete/i.test(s.status) ? '✓'
-                    : /progress|doing/i.test(s.status) ? '◐' : '○'}
-                </span>
-                <span className="truncate">{s.title}</span>
-              </li>
-            ))}
+          <ol className="mt-1.5 max-h-[132px] space-y-1 overflow-y-auto pr-1">
+            {plan.map((s, i) => {
+              const done = /done|complete/i.test(s.status);
+              const doing = i === planDoing;
+              return (
+                <li key={`${s.title}-${i}`} className="flex items-center gap-2 text-[12px] leading-snug">
+                  <span aria-hidden className="flex w-4 flex-none justify-center">
+                    {done
+                      ? <Check size={13} className="text-emerald-400" />
+                      : doing
+                        ? <Loader2 size={12} className="animate-spin text-violet-300" />
+                        : <Circle size={9} className="text-zinc-500" />}
+                  </span>
+                  <span title={s.title}
+                        className={'min-w-0 truncate '
+                          + (done ? 'text-zinc-500 line-through'
+                            : doing ? 'font-medium text-zinc-100' : 'text-zinc-300')}>
+                    {s.title}
+                  </span>
+                </li>
+              );
+            })}
           </ol>
         </div>
       )}
       {open && (
         <div role="listbox" aria-label="Completions"
-             className="absolute bottom-full left-3 z-40 mb-1 w-[min(460px,90%)] overflow-hidden rounded-md border border-glass-border bg-surface-1 shadow-depth">
+             className="absolute bottom-full left-3 z-40 mb-1 w-[min(460px,90%)] overflow-hidden rounded-sm border border-white/10 bg-surface-1 shadow-depth">
           {token.kind === '@' && token.frag === '' && (
-            <p className="border-b border-glass-border px-3 py-1.5 text-[12px] text-zinc-muted">
+            <p className="border-b border-white/10 px-3 py-1 text-[11px] ide-dim">
               files and folders in this session's folders
             </p>
           )}
           {checking && (
-            <p className="px-3 py-2 text-[12px] text-zinc-muted">checking…</p>
+            <p className="px-3 py-1 text-[11px] text-zinc-muted">checking…</p>
           )}
-          <ul className="max-h-[240px] overflow-auto">
+          <ul className="max-h-[220px] overflow-auto">
             {rows.map((r, i) => (
               <li key={`${r.value}-${i}`}>
                 <button type="button" role="option" aria-selected={i === pick}
@@ -506,27 +569,27 @@ export function Composer({ input, setInput, disabled, readOnly, setReadOnly,
                           if (r.value === '#checks' || r.value === '#problems') void runProblemCheck(r.value);
                           else accept(r.value);
                         }}
-                        className={'flex w-full items-baseline gap-2 px-3 py-1.5 text-left hover:bg-white/5 '
+                        className={'flex w-full items-baseline gap-2 px-3 py-1 text-left hover:bg-white/5 '
                           + (i === pick ? 'bg-white/5' : '')}>
                   {/* Two weights, not two shades of one: the command is what
                       you press, the hint is what it does. Same size and
                       colour made "/undo restore the last checkpoint" read as
                       one blurred line. */}
-                  <span className="flex-none truncate text-[13px] font-medium text-zinc-100">{r.label}</span>
-                  <span aria-hidden className="flex-none text-zinc-600">·</span>
-                  <span className="min-w-0 flex-1 truncate text-[11px] text-zinc-muted"
+                  <span className="flex-none truncate text-[11.5px] font-medium text-zinc-200">{r.label}</span>
+                  <span aria-hidden className="flex-none text-zinc-400">·</span>
+                  <span className="min-w-0 flex-1 truncate text-[10.5px] text-zinc-muted ide-mono"
                         title={r.hint}>{r.hint}</span>
                 </button>
               </li>
             ))}
           </ul>
           {(mErr || checkNote) && (
-            <p className="border-t border-glass-border px-3 py-1.5 text-[12px] text-warn">
+            <p className="border-t border-white/10 px-3 py-1 text-[11px] text-warn">
               {mErr || checkNote}
             </p>
           )}
           {token.kind === '@' && mentions.length > 0 && (
-            <p className="border-t border-glass-border px-3 py-1 text-[11px] text-zinc-muted">
+            <p className="border-t border-white/10 px-3 py-1 text-[11px] text-zinc-muted">
               Tab to insert · {rows.length} shown
             </p>
           )}
@@ -551,17 +614,17 @@ export function Composer({ input, setInput, disabled, readOnly, setReadOnly,
           ? 'open a folder first'
           : 'Ask the agent to make a change…'}
         aria-label="Ask the agent for a change"
-        className="w-full resize-none bg-transparent px-4 pt-3.5 text-[15px] leading-relaxed outline-none placeholder:text-zinc-muted disabled:opacity-50"
+        className="w-full resize-none bg-transparent px-3 pt-2.5 pb-1 font-sans text-[13.5px] leading-relaxed outline-none placeholder:text-zinc-muted disabled:opacity-50"
       />
 
       {/* What the agent will be handed, as chips. Removable, because the chip
           and the text are the same thing: dismissing one edits the message. */}
       {(chipPaths.length > 0 || !!meta.maxHops || problems.length > 0
         || !!browserPage) && (
-        <div className="flex flex-wrap items-center gap-1.5 px-3 pt-1.5">
+        <div className="flex flex-wrap items-center gap-1 px-3 pt-1">
           {browserPage && (
             <span title={`${browserPage.title || ''}\n${browserPage.url}`}
-                  className="flex max-w-[300px] items-center gap-1 rounded-md border border-info/40 bg-info-dim px-1.5 py-0.5 text-[12px] text-info">
+                  className="flex max-w-[300px] items-center gap-1 rounded-sm border border-violet-400/40 bg-violet-400/10 px-1.5 py-0.5 font-mono text-[11px] text-violet-300">
               <Globe size={12} aria-hidden className="flex-none" />
               {browserPage.url.replace(/^https?:\/\//, '').slice(0, 40)}
               {!!browserPage.errors?.length && (
@@ -574,7 +637,7 @@ export function Composer({ input, setInput, disabled, readOnly, setReadOnly,
           )}
           {chipPaths.map((p) => (
             <span key={p}
-                  className="flex items-center gap-1 rounded-md border border-glass-border bg-surface-1 px-1.5 py-0.5 font-mono text-[11.5px] text-zinc-200">
+                  className="flex items-center gap-1 rounded-sm border border-white/10 bg-surface-1 px-1.5 py-0.5 font-mono text-[11px] text-zinc-200">
               <button type="button" onClick={() => onPickFile(p)}
                       title={`Open ${p} in the editor`}
                       className="max-w-[220px] truncate hover:text-zinc-300">{p}</button>
@@ -586,7 +649,7 @@ export function Composer({ input, setInput, disabled, readOnly, setReadOnly,
           ))}
           {problems.length > 0 && (
             <span title={problems.map((p) => `${p.path || ''} ${p.message}`).join('\n')}
-                  className="flex items-center gap-1 rounded-md border border-warn/40 bg-warn-dim px-1.5 py-0.5 text-[12px] text-warn">
+                  className="flex items-center gap-1 rounded-sm border border-warn/40 bg-warn-dim px-1.5 py-0.5 font-mono text-[11px] text-warn">
               <TriangleAlert size={12} aria-hidden className="flex-none" />
               {problems.length} problem{problems.length === 1 ? '' : 's'}
               <button type="button" aria-label="Remove problems from context"
@@ -597,49 +660,102 @@ export function Composer({ input, setInput, disabled, readOnly, setReadOnly,
           {!!meta.maxHops && (
             <span title={`the loop stops after this many model calls (${meta.contextCap
               ? `, context ceiling ${meta.contextCap} chars` : ''})`}
-                  className="rounded-md border border-glass-border px-1.5 py-0.5 font-mono text-[12px] text-zinc-muted">
+                  className="rounded-sm border border-white/10 px-1.5 py-0.5 font-mono text-[11px] text-zinc-muted">
               hop {meta.hops ?? 0}/{meta.maxHops}
             </span>
           )}
         </div>
       )}
 
-      <div className="flex flex-wrap items-center gap-1.5 px-3 pb-2.5 pt-1.5">
-        <button type="button" onClick={() => { setInput(`${input}@`); composerRef.current?.focus(); }}
-                aria-label="Attach context" title="Attach context (@)"
-                className="flex h-7 w-7 flex-none items-center justify-center rounded-full border border-glass-border text-zinc-muted hover:bg-white/5 hover:text-zinc-100">
-          <Plus size={14} />
-        </button>
-        <button type="button" onClick={onGit}
-                aria-label="Git" title="Git"
-                className="flex h-7 w-7 flex-none items-center justify-center rounded-full border border-glass-border text-zinc-muted hover:bg-white/5 hover:text-zinc-100">
-          <GitBranch size={14} />
-        </button>
-
-        {/* Plan / Build — always visible, the way OpenCode's agent switch is.
-            A dropdown hid the single most important choice (may the agent write
-            to your repo?); this keeps it one click away and impossible to miss. */}
-        <div role="group" aria-label="Agent mode"
-             className="flex h-7 flex-none items-center rounded-md border border-glass-border p-0.5">
-          <button type="button" onClick={() => setReadOnly(true)}
-                  aria-pressed={readOnly}
-                  title="Plan — read-only: it can investigate and explain, and cannot write"
-                  className={'rounded px-2 text-[11.5px] transition '
-                    + (readOnly
-                      ? 'bg-white/10 text-zinc-50'
-                      : 'text-zinc-400 hover:text-zinc-200')}>
-            Plan
+      <div className="flex items-center gap-1 overflow-x-auto px-3 pb-2 pt-1">
+        <div className="relative flex-none">
+          <button ref={attachBtnRef} type="button" onClick={() => setMenu(menu === 'attach' ? '' : 'attach')}
+                  aria-label="Attach context" title="Attach context" aria-expanded={menu === 'attach'}
+                  className={'flex h-6 w-6 items-center justify-center rounded-sm border transition-colors duration-150 '
+                    + (menu === 'attach'
+                      ? 'border-accent/50 bg-violet-400/10 text-violet-300 ring-1 ring-accent/30'
+                      : 'border-white/10 text-zinc-muted hover:bg-white/5 hover:text-zinc-200')}>
+            <Plus size={12} />
           </button>
-          <button type="button" onClick={() => setReadOnly(false)}
-                  aria-pressed={!readOnly}
-                  title="Build — it reads and edits files in this session's folders"
-                  className={'rounded px-2 text-[11.5px] transition '
-                    + (!readOnly
-                      ? 'bg-white/10 text-zinc-200'
-                      : 'text-zinc-400 hover:text-zinc-200')}>
-            Build
-          </button>
+          {menu === 'attach' && attachRect && createPortal(
+            <div role="menu" aria-label="Attach context" data-composer-menu=""
+                 className="fixed z-50 w-[320px] overflow-hidden rounded-sm border border-white/10 bg-surface-1 shadow-depth"
+                 style={{ left: attachRect.left, bottom: attachRect.bottom }}>
+              <button type="button" role="menuitem"
+                      onClick={() => { setMenu(''); insertAtCaret('@'); }}
+                      className="flex w-full items-center gap-2 px-2.5 py-1.5 text-left hover:bg-white/5">
+                <Plus size={12} className="flex-none text-zinc-muted" />
+                <span className="block">
+                  <span className="block font-mono text-[12px] text-zinc-200">From this workspace…</span>
+                  <span className="block font-mono text-[11px] leading-snug ide-dim">type to search files and folders (@)</span>
+                </span>
+              </button>
+              {!!attachFiles.length && (
+                <>
+                  <p className="border-t border-white/10 px-3 py-1 font-mono text-[10px] uppercase tracking-wide text-zinc-muted">
+                    workspace
+                  </p>
+                  <ul className="max-h-[180px] overflow-auto">
+                    {attachFiles.slice(0, 12).map((m) => (
+                      <li key={m.path}>
+                        <button type="button" role="menuitem"
+                                onClick={() => { setMenu(''); insertAtCaret(`@${m.path}${m.dir ? '/' : ''} `); }}
+                                className="flex w-full items-baseline gap-2 px-3 py-1 text-left hover:bg-white/5">
+                          <span className="flex-none truncate text-[11.5px] font-medium text-zinc-200">{m.name}</span>
+                          <span aria-hidden className="flex-none text-zinc-400">·</span>
+                          <span title={m.path} className="min-w-0 flex-1 truncate font-mono text-[10.5px] text-zinc-muted">{m.path}</span>
+                        </button>
+                      </li>
+                    ))}
+                  </ul>
+                </>
+              )}
+              <button type="button" role="menuitem" disabled={!onPickDiskFile || attachBusy}
+                      onClick={() => {
+                        void (async () => {
+                          setAttachBusy(true);
+                          setAttachNote('');
+                          const rel = await onPickDiskFile?.();
+                          setAttachBusy(false);
+                          if (rel) { setMenu(''); insertAtCaret(`@${rel} `); }
+                          else setAttachNote(onPickDiskFile ? 'picker cancelled, or no folder is open in this session yet' : 'disk picker unavailable');
+                        })();
+                      }}
+                      className="flex w-full items-center gap-2 border-t border-white/10 px-2.5 py-1.5 text-left hover:bg-white/5 disabled:opacity-40">
+                <Upload size={12} className="flex-none text-zinc-muted" />
+                <span className="block">
+                  <span className="block font-mono text-[12px] text-zinc-200">{attachBusy ? 'Picking…' : 'From disk…'}</span>
+                  <span className="block font-mono text-[11px] leading-snug ide-dim">copy a file or image into this workspace</span>
+                </span>
+              </button>
+              {attachNote && (
+                <p className="border-t border-white/10 px-3 py-1 text-[11px] text-warn">{attachNote}</p>
+              )}
+            </div>,
+            document.body,
+          )}
         </div>
+        {roots.length !== 1 && (
+        <button type="button" onClick={() => setProjectsOpen(true)}
+                title="Projects and sessions"
+                className="flex h-6 max-w-[170px] min-w-0 items-center gap-1 rounded-sm border border-white/10 px-2 text-[11px] font-mono text-zinc-300 hover:bg-white/5 transition-colors duration-150">
+          <FolderOpen size={11} className="text-zinc-400" />
+          <span className="min-w-0 truncate">{roots.length === 1 ? roots[0].name : roots.length ? `${roots.length} projects` : 'Projects'}</span>
+          <ChevronDown size={9} className="text-zinc-400" />
+        </button>
+        )}
+
+        {/* Plan / Build as a dropdown (like approval/model): the label shows
+            the current mode, the hints say what each one permits. */}
+        <Menu id="mode" label={readOnly ? 'Plan' : 'Build'}
+              open={menu === 'mode'} setOpen={setMenu}>
+          <MenuItem label="Plan" hint="read-only: investigate and explain, cannot write"
+                    active={readOnly}
+                    onClick={() => { setReadOnly(true); setMenu(''); }} />
+          <MenuItem label="Build" hint="reads and edits files in this session's folders"
+                    active={!readOnly}
+                    onClick={() => { setReadOnly(false); setMenu(''); }} />
+        </Menu>
 
         <Menu id="approval" label={approvalLabel} open={menu === 'approval'} setOpen={setMenu}>
           <MenuItem onClick={() => { setApproval('manual'); setMenu(''); }}
@@ -654,7 +770,6 @@ export function Composer({ input, setInput, disabled, readOnly, setReadOnly,
         </Menu>
 
         <Menu id="model" label={model ? model.split('/').slice(-1)[0] : 'Auto model'}
-              glyph={<Sparkles size={11} />}
               open={menu === 'model'} setOpen={setMenu}>
           <ModelMenu model={model}
                      onSelect={(id) => { setModel(id); setMenu(''); }}
@@ -662,87 +777,96 @@ export function Composer({ input, setInput, disabled, readOnly, setReadOnly,
                      label="the coding agent" />
         </Menu>
 
-        <button type="button" title="Reasoning effort"
-                onClick={() => setEffort((e) => e === 'High' ? 'Low' : e === 'Low' ? 'Medium' : 'High')}
-                className="flex h-7 flex-none items-center gap-1 rounded-md px-1.5 text-[11.5px] text-zinc-400 transition-colors hover:text-zinc-100">
-          <span>{effort}</span><ChevronDown size={11} />
-        </button>
+        {setEffort && (!efforts || efforts.length > 0) && (
+          <Menu id="effort"
+                label={effort ? `Think ${effort}` : 'Think'}
+                glyph={<Brain size={11} />}
+                hint="how much reasoning the model spends before acting"
+                open={menu === 'effort'} setOpen={setMenu}>
+            <MenuItem onClick={() => { setEffort(''); setMenu(''); }}
+                      active={!effort} label="Default"
+                      hint="the gateway's own choice for this model" />
+            {(efforts?.length ? efforts : ['low', 'medium', 'high']).map((lv) => (
+              <MenuItem key={lv}
+                        onClick={() => { setEffort(lv); setMenu(''); }}
+                        active={effort === lv}
+                        label={lv === 'xhigh' ? 'XHigh' : lv.charAt(0).toUpperCase() + lv.slice(1)}
+                        hint={lv === 'minimal' ? 'barely thinking — the fastest, cheapest pass'
+                          : lv === 'low' ? 'a little thinking, mostly fast tool calls'
+                          : lv === 'medium' ? 'balanced — reasons a step ahead of each action'
+                          : lv === 'high' ? 'most thinking; slower and more tokens'
+                          : lv === 'xhigh' ? 'beyond high — deep reasoning, slow'
+                          : lv === 'max' ? 'the maximum this model offers; slowest, costliest'
+                          : `reasoning effort: ${lv}`} />
+            ))}
+          </Menu>
+        )}
 
         <span className="min-w-0 flex-1" />
 
         {running && onEnqueue && input.trim() && (
-          <span className="flex-none text-[11px] text-zinc-500">Ctrl+Enter to queue</span>
+          <span className="flex-none text-[11px] text-zinc-400">Ctrl+Enter to queue</span>
         )}
         {running ? (
-          <button type="button" onClick={stop}
-                  title="Stop generation" aria-label="Stop generation"
-                  className="flex h-7 w-7 flex-none items-center justify-center rounded-lg bg-zinc-200 text-zinc-900 transition-colors hover:bg-white">
-            <Square size={11} fill="currentColor" />
-          </button>
+          <Btn variant="danger" size="sm" onClick={stop}
+               title="Stop generation" aria-label="Stop generation">
+            <Square size={10} fill="currentColor" />
+          </Btn>
         ) : (
-          <button type="button" onClick={() => {
-            const cmd = /^\/([a-z-]+)([\s\S]*)$/i.exec(input.trim());
-            if (cmd) { setInput(''); onCommand(cmd[1].toLowerCase(), (cmd[2] || '').trim()); return; }
-            send();
-          }}
-                  disabled={!input.trim() || disabled}
-                  aria-label="Send"
-                  className="flex h-8 w-8 flex-none items-center justify-center rounded-full bg-ok text-[#0b0b0e] font-bold transition hover:brightness-110 disabled:opacity-40">
-            <ArrowUp size={15} />
-          </button>
+          <Btn variant="primary" size="sm" disabled={!input.trim() || disabled}
+               onClick={() => {
+                 const cmd = /^\/([a-z-]+)([\s\S]*)$/i.exec(input.trim());
+                 if (cmd) { setInput(''); onCommand(cmd[1].toLowerCase(), (cmd[2] || '').trim()); return; }
+                 send(); }}
+               aria-label="Send">
+            <ArrowUp size={13} />
+          </Btn>
         )}
       </div>
       </div>
-      {/* Projects is its own centred dialog; it never reveals the Explorer. */}
-      <div className="mt-1.5 flex items-center gap-1.5">
-        <button type="button" onClick={() => setProjectsOpen(true)}
-                className="flex h-7 items-center gap-1.5 rounded-md border border-glass-border px-2 text-[12px] text-zinc-200 transition-colors hover:border-white/20 hover:bg-white/5">
-          <FolderOpen size={12} className="text-zinc-500" />
-          <span className="truncate">{roots.length === 1 ? roots[0].name : roots.length ? `${roots.length} projects` : 'Projects'}</span>
-          <ChevronDown size={10} className="text-zinc-500" />
-        </button>
-      </div>
+      {/* Projects was a detached row under the card — it now lives in the
+          controls row above, with the other session-level verbs. */}
       {projectsOpen && (
         <div className="fixed inset-0 z-[100] flex items-center justify-center bg-black/55 backdrop-blur-[3px]"
              onPointerDown={(e) => { if (e.target === e.currentTarget) setProjectsOpen(false); }}>
           <div role="dialog" aria-modal="true" aria-label="Projects"
-               className="w-[520px] max-w-[92vw] rounded-xl border border-glass-border bg-surface-1 shadow-2xl">
-            <div className="flex items-center gap-2 border-b border-glass-border px-4 py-3">
-              <FolderOpen size={15} className="text-accent" />
-              <span className="text-[13px] font-semibold text-zinc-100">Projects</span>
+               className="w-[520px] max-w-[92vw] rounded-sm border border-white/10 bg-surface-1 shadow-2xl">
+            <div className="flex items-center gap-1.5 border-b border-white/10 px-3 py-2">
+              <FolderOpen size={13} className="text-accent" />
+              <span className="text-[12px] font-semibold ide-mono text-zinc-100">Projects</span>
               <span className="min-w-0 flex-1" />
               <button type="button" aria-label="Close projects" onClick={() => setProjectsOpen(false)}
-                      className="flex h-6 w-6 items-center justify-center rounded-md text-zinc-500 hover:bg-white/5 hover:text-zinc-100">
-                <X size={14} />
+                      className="flex h-5 w-5 items-center justify-center rounded-sm text-zinc-400 hover:bg-white/5 hover:text-zinc-100">
+                <X size={12} />
               </button>
             </div>
-            <div className="max-h-[55vh] overflow-auto p-2">
+            <div className="max-h-[52vh] overflow-auto p-1.5">
               {projects && projects.length ? projects.map((p) => (
                 <div key={p.path}>
-                  <div className="flex items-center gap-1 rounded-md px-1 hover:bg-white/5"
+                  <div className="flex items-center gap-1 rounded-sm px-1 py-0.5 hover:bg-white/5"
                        onMouseEnter={(e) => openSessions(p, e.currentTarget)}
                        onMouseLeave={closeSoon}>
                     <button type="button" onClick={() => onOpenProject?.(p.path)}
-                            className="flex min-w-0 flex-1 items-center gap-2 px-2 py-2 text-left text-[13px] text-zinc-200">
-                      <FolderOpen size={13} className="text-zinc-500" />
-                      <span className="min-w-0 flex-1 truncate" title={p.path}>{p.name}</span>
-                      <span className="flex-none text-[11px] text-zinc-muted">{p.sessions.length}</span>
+                            className="flex min-w-0 flex-1 items-center gap-1.5 px-2 py-1.5 text-left font-mono text-[12px] text-zinc-200">
+                      <FolderOpen size={11} className="text-zinc-400" />
+                      <span className="min-w-0 flex-1 truncate ide-mono" title={p.path}>{p.name}</span>
+                      <span className="flex-none text-[10px] text-zinc-muted">{p.sessions.length}</span>
                     </button>
                     {p.sessions.length > 0 && (
-                      <span aria-hidden className="flex h-6 w-6 flex-none items-center justify-center text-zinc-500">
-                        <ChevronRight size={12} />
+                      <span aria-hidden className="flex h-5 w-5 flex-none items-center justify-center text-zinc-400">
+                        <ChevronRight size={9} />
                       </span>
                     )}
                   </div>
                 </div>
               )) : (
-                <p className="px-3 py-4 text-center text-[12px] text-zinc-muted">No projects yet.</p>
+                <p className="px-3 py-3 text-center text-[11px] text-zinc-muted">No projects yet.</p>
               )}
             </div>
-            <div className="border-t border-glass-border p-2">
+            <div className="border-t border-white/10 p-1">
               <button type="button" onClick={() => { setProjectsOpen(false); (onBrowseDisk || onAddFolder)(); }}
-                      className="flex w-full items-center gap-2 rounded-md px-3 py-2 text-left text-[13px] text-zinc-200 hover:bg-white/5">
-                <Plus size={13} className="text-zinc-500" /> Open a new project…
+                      className="flex w-full items-center gap-1.5 rounded-sm px-2.5 py-1.5 text-left font-mono text-[12px] text-zinc-200 hover:bg-white/5">
+                <Plus size={11} className="text-zinc-400" /> Open a new project…
               </button>
             </div>
           </div>
@@ -750,7 +874,7 @@ export function Composer({ input, setInput, disabled, readOnly, setReadOnly,
       )}
       {fly && createPortal(
         <div role="menu" aria-label={`Sessions for ${fly.name}`}
-             className="fixed z-[130] w-[248px] overflow-hidden rounded-md border border-glass-border bg-surface-2 p-1 shadow-depth"
+             className="fixed z-[130] w-[248px] overflow-hidden rounded-md border border-white/10 bg-surface-2 p-1 shadow-depth"
              style={flyoutStyle(fly.rect)}
              onMouseEnter={keepOpen}
              onMouseLeave={closeSoon}>
@@ -758,12 +882,12 @@ export function Composer({ input, setInput, disabled, readOnly, setReadOnly,
             <button key={s.sid} type="button" role="menuitem"
                     onClick={() => { onSwitchSession?.(s.sid); setFly(null); setProjectsOpen(false); }}
                     title={s.updated ? new Date(s.updated * 1000).toLocaleString() : ''}
-                    className="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-[12px] text-zinc-300 hover:bg-white/5 hover:text-zinc-100">
+                    className="flex w-full items-center gap-1.5 rounded-sm px-2 py-1 text-left font-mono text-[11px] text-zinc-300 hover:bg-white/5 hover:text-zinc-200 transition-colors duration-150">
               {/* The dot is the session you are in, not the one the server
                   thinks is current (it binds per request, so it is false). */}
               <span aria-hidden className={'h-1.5 w-1.5 flex-none rounded-full '
                 + (s.sid === sid ? 'bg-accent' : 'bg-transparent')} />
-              <span className={'min-w-0 flex-1 truncate'
+              <span className={'min-w-0 flex-1 truncate ide-mono'
                 + (s.sid === sid ? ' font-medium text-zinc-100' : '')}>{sessionName(s)}</span>
               {!!s.pending_review && (
                 <span className="flex-none rounded-full bg-warn/15 px-1.5 py-px text-[10px] font-semibold tabular-nums text-warn"
@@ -799,17 +923,35 @@ function flyoutStyle(rect: DOMRect): React.CSSProperties {
 }
 
 export function Menu({ id, label, glyph, hint, open, setOpen, children }: {
-  id: 'mode' | 'approval' | 'folder' | 'model' | 'projects';
+  id: 'mode' | 'approval' | 'folder' | 'model' | 'projects' | 'attach' | 'effort';
   label: string;
   glyph?: React.ReactNode;
   hint?: string;
   open: boolean;
-  setOpen: (v: '' | 'mode' | 'approval' | 'folder' | 'model' | 'projects') => void;
+  setOpen: (v: '' | 'mode' | 'approval' | 'folder' | 'model' | 'projects' | 'attach' | 'effort') => void;
   children: React.ReactNode;
 }) {
+  /* The dropdown renders in a portal, fixed above the button: the controls
+     row scrolls horizontally (overflow-x-auto), which clips any absolutely
+     positioned child that extends above it — the menu existed in the DOM
+     with a correct rect and was simply never painted. The portal carries
+     data-composer-menu so the outside-click closer does not eat its clicks. */
+  const btnRef = useRef<HTMLButtonElement | null>(null);
+  const [rect, setRect] = useState<{ left: number; bottom: number } | null>(null);
+  useEffect(() => {
+    if (!open || !btnRef.current) return undefined;
+    const r = btnRef.current.getBoundingClientRect();
+    setRect({
+      left: Math.min(r.left, Math.max(8, window.innerWidth - 308)),
+      bottom: window.innerHeight - r.top + 4,
+    });
+    const onResize = () => setOpen('');
+    window.addEventListener('resize', onResize);
+    return () => window.removeEventListener('resize', onResize);
+  }, [open, setOpen]);
   return (
     <div className="relative">
-      <button type="button"
+      <button ref={btnRef} type="button"
               onClick={() => setOpen(open ? '' : id)}
               aria-expanded={open}
               /* Bordered, not bare text. These three controls choose whether
@@ -819,19 +961,21 @@ export function Menu({ id, label, glyph, hint, open, setOpen, children }: {
                  The open state is a ring as well as a background, because a
                  border colour alone is not visible enough at this size. */
               className={
-                'flex h-7 items-center gap-1.5 rounded-md border px-2 text-[12px] '
+                'flex h-6 items-center gap-1.5 rounded-sm border px-2 font-mono text-[11px] '
                 + (open
-                  ? 'border-glass-border bg-white/10 text-zinc-50 ring-1 ring-white/20'
-                  : 'border-glass-border text-zinc-200 hover:border-white/20 hover:bg-white/5')}>
+                  ? 'border-accent/50 bg-violet-400/10 text-violet-300 ring-1 ring-accent/30'
+                  : 'border-white/10 text-zinc-300 hover:border-white/20 hover:bg-white/5')}>
         {glyph && <span aria-hidden className="text-zinc-muted">{glyph}</span>}
         <span className="max-w-[180px] truncate">{label}</span>
         <ChevronDown size={10} aria-hidden className="flex-none text-zinc-muted" />
       </button>
-      {open && (
-        <div role="menu"
-             className="absolute bottom-full left-0 z-30 mb-1 w-[300px] overflow-hidden rounded-md border border-glass-border bg-surface-1 shadow-depth">
+      {open && rect && createPortal(
+        <div role="menu" data-composer-menu=""
+             className="fixed z-50 w-[300px] overflow-hidden rounded-sm border border-white/10 bg-surface-1 shadow-depth"
+             style={{ left: rect.left, bottom: rect.bottom }}>
           {children}
-        </div>
+        </div>,
+        document.body,
       )}
       {hint && !open && (
         <span className="sr-only">{hint}</span>
@@ -848,10 +992,10 @@ function MenuItem({ label, hint, active, onClick }: {
 }) {
   return (
     <button type="button" role="menuitem" onClick={onClick}
-            className={'block w-full px-3 py-2 text-left hover:bg-white/5 '
+            className={'block w-full px-2.5 py-1.5 text-left hover:bg-white/5 '
               + (active ? 'text-zinc-100' : 'text-zinc-300')}>
-      <span className="block text-[13px]">{label}</span>
-      {hint && <span className="block text-[12px] leading-snug text-zinc-muted">{hint}</span>}
+      <span className="block font-mono text-[12px]">{label}</span>
+      {hint && <span className="block font-mono text-[11px] leading-snug ide-dim">{hint}</span>}
     </button>
   );
 }

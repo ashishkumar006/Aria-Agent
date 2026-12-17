@@ -26,10 +26,16 @@ MCP_SERVER = Path(mcp_server.__file__)
 
 def test_render_document_is_registered_as_an_mcp_tool():
     """A bare function is invisible to the model. This is the whole bug."""
-    tree = ast.parse(MCP_SERVER.read_text(encoding="utf-8"))
-    fn = next(n for n in ast.walk(tree)
-              if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))
-              and n.name == "render_document")
+    # Tool implementations live in mcp_tools/ since the split; the facade
+    # (mcp_server.py) only re-exports. Parse the facade plus every submodule.
+    trees = [ast.parse(MCP_SERVER.read_text(encoding="utf-8"))]
+    tools_dir = MCP_SERVER.parent / "mcp_tools"
+    trees += [ast.parse(p.read_text(encoding="utf-8"))
+              for p in sorted(tools_dir.glob("*.py"))]
+    fn = next((n for tree in trees for n in ast.walk(tree)
+               if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))
+               and n.name == "render_document"), None)
+    assert fn is not None, "render_document is not defined in mcp_server or mcp_tools/"
     decorators = []
     for d in fn.decorator_list:
         target = d.func if isinstance(d, ast.Call) else d
