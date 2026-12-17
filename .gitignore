@@ -42,7 +42,7 @@ tmp/
 .cache/
 
 # ── Archive (debug scripts, test dumps — not part of the deliverable) ─────
-archive/
+/archive/
 
 # ── JS build outputs / dependencies (covered per-package too; belt first) ──
 node_modules/
@@ -56,6 +56,8 @@ build/
 
 # LaTeX compile cache + last-failed source (contains user content traces)
 llm_gatewayV9/tools/cache/*.tex
+llm_gatewayV9/tools/cache/*.cache-*
+llm_gatewayV9/tools/cache/fonts.conf
 
 # Agent runtime logs (tracked copies predate the *.out* rule)
 S9SharedCode/code/logs/

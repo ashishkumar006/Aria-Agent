@@ -1,5 +1,5 @@
 import json, urllib.request, os
-TOKEN = os.environ.get('GATEWAY_TOKEN', '3GUuP3hEpOvaF1JE2TEiEq_WedZj1-JfjqcvgHcQn8w')
+TOKEN = os.environ.get('GATEWAY_TOKEN', '')
 
 def get(path, base='http://127.0.0.1:8109'):
     req = urllib.request.Request(f'{base}{path}', headers={
